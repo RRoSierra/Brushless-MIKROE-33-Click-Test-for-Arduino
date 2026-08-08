@@ -548,7 +548,7 @@ typedef int8_t err_t;
 #define BRUSHLESS33_ALGO_STATE_MPET_KE_MEASURE      0x14 // Acelerando para medir Ke
 #define BRUSHLESS33_ALGO_STATE_MPET_DONE            0x17 // MPET completado con exito
 #define BRUSHLESS33_ALGO_STATE_MPET_FAULT           0x18 // Fallo en la medicion
-#define BRUSHLESS33_MPET_TIMEOUT_MS                 25000UL
+#define BRUSHLESS33_MPET_TIMEOUT_MS                 2500000UL
 #define BRUSHLESS33_MPET_KE_DUTY                    0.15f
 // MAX_SPEED = 6000 (1000 Hz electricos) conservando KP/KI del default_cfg, con bit de paridad valido
 #define BRUSHLESS33_MPET_CLOSED_LOOP4_CFG           0xA1871770ul

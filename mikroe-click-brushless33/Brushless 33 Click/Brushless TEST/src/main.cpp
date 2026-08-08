@@ -1,634 +1,672 @@
-/*!
- * @file main.cpp
- * @brief Menu UART para probar el modulo Brushless 33 (MCF8316A) con un
- * motor A2212/15T 930KV en un Arduino Nano (ATmega328P, 16 MHz).
- * @details Comandos por Serial a 115200 baud. El PWM de velocidad sale por
- * el pin 9 (Timer1, 5 kHz) porque el analogWrite estandar del Nano solo
- * genera 490/980 Hz, demasiado bajo para el MCF8316A (rango 1-10 kHz).
- */
+/****************************************************************************
+ * main.cpp
+ * ---------------------------------------------------------------------
+ * Menu serial de debug / configuracion / operacion para el driver
+ * MCF8316A (Brushless 33 Click - MikroE) sobre Arduino Nano.
+ *
+ * Motor objetivo: 930 KV, 7 pares de polos.
+ *
+ * Pines usados (definidos por el usuario):
+ *   PIN_SPEED = 9  -> PWM Timer1 (OCR1A) hacia SPEED del click
+ *   PIN_BRAKE = 4  -> BRAKE (AN),  activo alto
+ *   PIN_DIR   = 5  -> DIR   (RST), bajo = CCW, alto = CW
+ *   PIN_FAULT = 6  -> FAULT (INT), activo bajo
+ *   I2C       -> A4 (SDA) / A5 (SCL), manejado por Wire dentro de la libreria
+ *
+ * Conjunto de comandos (linea terminada en '\n', se puede usar el monitor
+ * serie de Arduino IDE con "Newline" o "Both NL & CR"):
+ *
+ *   h                 - Muestra este menu
+ *   i                 - Inicializa el driver (pines + I2C)
+ *   d                 - Carga configuracion por defecto (EEPROM) del driver
+ *   m                 - Ejecuta auto-configuracion MPET (mide R, L, Ke)
+ *   s                 - Arranca PWM (motor gira con el duty actual)
+ *   x                 - Detiene PWM (duty 0, motor en freewheel)
+ *   v <0-100>         - Fija el duty cycle en % (ej: "v 25")
+ *   +                 - Incrementa duty 5%
+ *   -                 - Decrementa duty 5%
+ *   f                 - Alterna direccion (CW <-> CCW)
+ *   fw                - Fuerza direccion CW
+ *   fc                - Fuerza direccion CCW
+ *   b                 - Activa freno (BRAKE = alto)
+ *   r                 - Libera freno (BRAKE = bajo)
+ *   c                 - Limpia fallas latentes (CLR_FLT)
+ *   t                 - Lee y decodifica registros de falla + pin FAULT
+ *   l                 - Lee telemetria puntual (RPM, VM, Ibus, estado algo)
+ *   k                 - Alterna modo monitor continuo (telemetria cada 500 ms)
+ *   w <addr_hex> <data_hex> - Escribe un registro de 32 bits (debug)
+ *   g <addr_hex>      - Lee un registro de 32 bits y lo imprime (debug)
+ *   e                 - Vuelca (dump) los registros EEPROM principales
+ *   ?                 - Estado general resumido (duty, dir, freno, fault pin)
+ *
+ * NOTA: este archivo asume que brushless33.h / brushless33.cpp (version
+ * adaptada a Arduino, HAL MikroE reemplazado por Wire + Timer1) estan en
+ * la misma carpeta del sketch.
+ ****************************************************************************/
 
 #include <Arduino.h>
-#include <stdlib.h>
-#include <ctype.h>
-
 #include "brushless33.h"
 
+// ------------------------------------------------------------------------
+// Definicion de pines (segun hardware del usuario)
+// ------------------------------------------------------------------------
 #define PIN_SPEED   9    // PWM del Timer1 (OCR1A) hacia el pin SPEED del click
 #define PIN_BRAKE   4    // BRAKE (AN en MikroBUS), activo alto
 #define PIN_DIR     5    // DIR (RST), bajo = CCW, alto = CW
 #define PIN_FAULT   6    // FAULT (INT), activo bajo
 
-#define WAKE_DUTY   0.10f   // duty minimo de arranque (el demo MikroE arranca en 0.1)
-#define WAKE_MS     100UL   // duracion del pulso de despertar
-#define RAMP_MS     8000UL  // rampa de arranque 0 -> 100 % en 8 s
-#define RAMP_DOWN_MS 3000UL // rampa de parada 100 -> 0 % en 3 s
+// ------------------------------------------------------------------------
+// Datos del motor (solo para mostrar en pantalla / referencia de calculo,
+// el MCF8316A obtiene R, L y Ke reales mediante la rutina MPET)
+// ------------------------------------------------------------------------
+#define MOTOR_KV          930
+#define MOTOR_POLE_PAIRS  7
 
-#define POLE_PAIRS  7    // pares de polos del A2212 930KV (14 polos fisicos / 2)
+// ------------------------------------------------------------------------
+// Objetos del driver
+// ------------------------------------------------------------------------
+static brushless33_t     motor_ctx;
+static brushless33_cfg_t motor_cfg;
 
-#define REG_MTR_PARAMS 0x000E6ul // MTR_PARAMS: MOTOR_R/BEMF/L tras MPET (0 si no completo)
+// ------------------------------------------------------------------------
+// Estado local de la aplicacion
+// ------------------------------------------------------------------------
+static bool     g_initialized   = false;
+static bool     g_monitor_mode  = false;
+static float    g_duty          = 0.0f;      // 0.0 .. 1.0
+static uint8_t  g_dir           = BRUSHLESS33_DIR_CW;
+static uint32_t g_last_monitor  = 0;
+static const uint32_t MONITOR_PERIOD_MS = 500;
 
-static brushless33_t brushless;
+// ------------------------------------------------------------------------
+// Buffer de linea serial
+// ------------------------------------------------------------------------
+static char     g_line[64];
+static uint8_t  g_line_len = 0;
 
-static bool motor_running = false;
-static bool ramp_active = false;
-static float cur_duty = 0.0f;
-static float ramp_from = 0.0f;
-static float ramp_to = 0.0f;
-static unsigned long ramp_start_ms = 0;
-static unsigned long ramp_duration_ms = 0;
-static unsigned long wake_start_ms = 0;
-static bool dir_cw = true;
-static bool brake_on = false;
-static bool tele_stream = false;      // streaming continuo de telemetria (Serial Plotter)
-static unsigned long last_tele_ms = 0;
-
-static void begin_ramp ( float from, float to, unsigned long dur_ms )
+// =========================================================================
+// Utilidades de impresion
+// =========================================================================
+static void print_hex32( const __FlashStringHelper *label, uint32_t val )
 {
-    ramp_from = from;
-    ramp_to = to;
-    ramp_duration_ms = dur_ms;
-    ramp_start_ms = millis( );
-    ramp_active = true;
+    Serial.print( label );
+    Serial.print( F( "0x" ) );
+    if ( val < 0x10000000ul ) Serial.print( '0' );
+    if ( val < 0x1000000ul )  Serial.print( '0' );
+    if ( val < 0x100000ul )   Serial.print( '0' );
+    if ( val < 0x10000ul )    Serial.print( '0' );
+    if ( val < 0x1000ul )     Serial.print( '0' );
+    if ( val < 0x100ul )      Serial.print( '0' );
+    if ( val < 0x10ul )       Serial.print( '0' );
+    Serial.println( val, HEX );
 }
 
-static void start_motor ( void )
+static void print_menu( void )
 {
-    brushless33_release_brake ( &brushless );
-    brake_on = false;
-    brushless33_set_duty_cycle ( &brushless, WAKE_DUTY );
-    cur_duty = WAKE_DUTY;
-    wake_start_ms = millis( );
-    ramp_active = false;
-    motor_running = true;
-    Serial.println( F( "Motor: arrancando..." ) );
+    Serial.println( F( "\r\n==================================================" ) );
+    Serial.println( F( " MCF8316A - Brushless 33 Click - Menu Serial (Nano)" ) );
+    Serial.print  ( F( " Motor: " ) );
+    Serial.print  ( MOTOR_KV );
+    Serial.print  ( F( " KV, " ) );
+    Serial.print  ( MOTOR_POLE_PAIRS );
+    Serial.println( F( " pares de polos" ) );
+    Serial.println( F( "==================================================" ) );
+    Serial.println( F( " h            Mostrar este menu" ) );
+    Serial.println( F( " i            Inicializar driver (pines + I2C)" ) );
+    Serial.println( F( " d            Cargar configuracion por defecto (EEPROM)" ) );
+    Serial.println( F( " m            Ejecutar auto-configuracion MPET" ) );
+    Serial.println( F( " s            Arrancar PWM" ) );
+    Serial.println( F( " x            Detener PWM (duty 0)" ) );
+    Serial.println( F( " v <0-100>    Fijar duty cycle en %  (ej: v 25)" ) );
+    Serial.println( F( " +  / -       Duty +5% / -5%" ) );
+    Serial.println( F( " f            Alternar direccion CW/CCW" ) );
+    Serial.println( F( " fw / fc      Forzar direccion CW / CCW" ) );
+    Serial.println( F( " b  / r       Activar / liberar freno" ) );
+    Serial.println( F( " c            Limpiar fallas (CLR_FLT)" ) );
+    Serial.println( F( " t            Leer y decodificar fallas" ) );
+    Serial.println( F( " l            Telemetria puntual (RPM, VM, Ibus)" ) );
+    Serial.println( F( " k            Alternar monitor continuo (cada 500ms)" ) );
+    Serial.println( F( " w AAAA DDDDDDDD   Escribir registro 32b (hex, sin 0x)" ) );
+    Serial.println( F( " g AAAA            Leer registro 32b (hex, sin 0x)" ) );
+    Serial.println( F( " e            Dump de registros EEPROM principales" ) );
+    Serial.println( F( " ?            Estado general resumido" ) );
+    Serial.println( F( "==================================================" ) );
 }
 
-static void stop_motor ( void )
+static void print_status_line( void )
 {
-    if ( ramp_active && ramp_to > ramp_from )
+    Serial.print  ( F( "[Estado] duty=" ) );
+    Serial.print  ( g_duty * 100.0f, 1 );
+    Serial.print  ( F( "%  dir=" ) );
+    Serial.print  ( g_dir == BRUSHLESS33_DIR_CW ? F( "CW" ) : F( "CCW" ) );
+    Serial.print  ( F( "  FAULTn=" ) );
+    Serial.print  ( g_initialized ? brushless33_get_fault_pin( &motor_ctx ) : 1 );
+    Serial.print  ( F( "  init=" ) );
+    Serial.println( g_initialized ? F( "SI" ) : F( "NO" ) );
+}
+
+static bool require_init( void )
+{
+    if ( !g_initialized )
     {
-        ramp_to = 0.0f;   // invertir una rampa en curso
+        Serial.println( F( "Error: primero ejecute 'i' para inicializar el driver." ) );
+        return false;
+    }
+    return true;
+}
+
+// =========================================================================
+// Acciones de alto nivel
+// =========================================================================
+static void do_init( void )
+{
+    brushless33_cfg_setup( &motor_cfg );
+
+    // Mapeo manual de pines (equivalente a BRUSHLESS33_MAP_PINS)
+    motor_cfg.speed = PIN_SPEED;
+    motor_cfg.brake = PIN_BRAKE;
+    motor_cfg.dir   = PIN_DIR;
+    motor_cfg.fault = PIN_FAULT;
+    motor_cfg.scl   = HAL_PIN_NC;   // documental: Wire usa A5
+    motor_cfg.sda   = HAL_PIN_NC;   // documental: Wire usa A4
+
+    motor_cfg.i2c_speed    = BRUSHLESS33_I2C_STANDARD; // 100 kHz
+    motor_cfg.i2c_address  = BRUSHLESS33_DEVICE_ADDRESS;
+    motor_cfg.dev_pwm_freq = BRUSHLESS33_DEF_FREQ;      // 5 kHz
+
+    if ( brushless33_init( &motor_ctx, &motor_cfg ) == BRUSHLESS33_OK )
+    {
+        g_initialized = true;
+        g_duty = 0.0f;
+        g_dir  = BRUSHLESS33_DIR_CW;
+        Serial.println( F( "OK: driver inicializado (I2C 100kHz, PWM 5kHz en D9)." ) );
     }
     else
     {
-        begin_ramp ( cur_duty, 0.0f, RAMP_DOWN_MS );
-    }
-    motor_running = false;
-    Serial.println( F( "Motor: deteniendo..." ) );
-}
-
-static void set_duty_direct ( float duty )
-{
-    duty = constrain ( duty, 0.0f, 1.0f );
-    ramp_active = false;
-    brushless33_set_duty_cycle ( &brushless, duty );
-    cur_duty = duty;
-    if ( duty > 0.0f )
-    {
-        motor_running = true;
+        Serial.println( F( "Error al inicializar el driver." ) );
     }
 }
 
-static void update_ramp ( void )
+static void do_default_cfg( void )
 {
-    if ( !ramp_active )
+    if ( !require_init( ) ) return;
+
+    Serial.println( F( "Cargando configuracion por defecto en EEPROM del MCF8316A..." ) );
+    err_t err = brushless33_default_cfg( &motor_ctx );
+    if ( err == BRUSHLESS33_OK )
     {
+        Serial.println( F( "OK: configuracion por defecto aplicada y verificada." ) );
+    }
+    else
+    {
+        Serial.println( F( "Error: fallo al aplicar/verificar la configuracion por defecto." ) );
+        Serial.println( F( "Revise alimentacion de VM, direccion I2C y cableado SDA/SCL." ) );
+    }
+}
+
+static void do_mpet( void )
+{
+    if ( !require_init( ) ) return;
+
+    Serial.println( F( "\r\n*** Asegurese de que el motor este libre para girar y con VM aplicado ***" ) );
+    Serial.println( F( "Iniciando MPET (esto puede tardar varios segundos)..." ) );
+
+    err_t err = brushless33_run_auto_mpet( &motor_ctx );
+    g_duty = 0.0f; // la rutina deja el duty en 0 al terminar
+
+    if ( err == BRUSHLESS33_OK )
+    {
+        Serial.println( F( "MPET finalizado correctamente. Parametros R/L/Ke guardados en shadow regs." ) );
+        Serial.println( F( "Sugerencia: use 'e' para revisar CLOSED_LOOP2/3 (MOTOR_RES/IND/BEMF_CONST)." ) );
+    }
+    else
+    {
+        Serial.println( F( "MPET fallo o expiro el timeout. Revise 't' para ver el registro de fallas." ) );
+    }
+}
+
+static void do_start( void )
+{
+    if ( !require_init( ) ) return;
+    brushless33_pwm_start( &motor_ctx );
+    brushless33_set_duty_cycle( &motor_ctx, g_duty );
+    Serial.println( F( "PWM iniciado." ) );
+}
+
+static void do_stop( void )
+{
+    if ( !require_init( ) ) return;
+    g_duty = 0.0f;
+    brushless33_set_duty_cycle( &motor_ctx, g_duty );
+    brushless33_pwm_stop( &motor_ctx );
+    Serial.println( F( "PWM detenido (duty 0)." ) );
+}
+
+static void do_set_duty( float percent )
+{
+    if ( !require_init( ) ) return;
+    if ( percent < 0.0f )   percent = 0.0f;
+    if ( percent > 100.0f ) percent = 100.0f;
+    g_duty = percent / 100.0f;
+    brushless33_set_duty_cycle( &motor_ctx, g_duty );
+    Serial.print( F( "Duty fijado a " ) );
+    Serial.print( percent, 1 );
+    Serial.println( F( " %" ) );
+}
+
+static void do_dir_toggle( void )
+{
+    if ( !require_init( ) ) return;
+    brushless33_switch_direction( &motor_ctx );
+    g_dir = digitalRead( motor_ctx.dir );
+    Serial.print( F( "Direccion: " ) );
+    Serial.println( g_dir == BRUSHLESS33_DIR_CW ? F( "CW" ) : F( "CCW" ) );
+}
+
+static void do_dir_set( uint8_t dir )
+{
+    if ( !require_init( ) ) return;
+    brushless33_set_direction( &motor_ctx, dir );
+    g_dir = dir;
+    Serial.print( F( "Direccion forzada: " ) );
+    Serial.println( g_dir == BRUSHLESS33_DIR_CW ? F( "CW" ) : F( "CCW" ) );
+}
+
+static void do_brake( bool on )
+{
+    if ( !require_init( ) ) return;
+    if ( on )
+    {
+        brushless33_pull_brake( &motor_ctx );
+        Serial.println( F( "Freno ACTIVADO." ) );
+    }
+    else
+    {
+        brushless33_release_brake( &motor_ctx );
+        Serial.println( F( "Freno LIBERADO." ) );
+    }
+}
+
+static void do_clear_fault( void )
+{
+    if ( !require_init( ) ) return;
+    if ( brushless33_clear_fault( &motor_ctx ) == BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Fallas limpiadas (CLR_FLT + CLR_FLT_RETRY_CNT)." ) );
+    }
+    else
+    {
+        Serial.println( F( "Error I2C al limpiar fallas." ) );
+    }
+}
+
+static void print_fault_bit( bool set, const __FlashStringHelper *name )
+{
+    if ( set )
+    {
+        Serial.print( F( "   [X] " ) );
+        Serial.println( name );
+    }
+}
+
+static void do_read_faults( void )
+{
+    if ( !require_init( ) ) return;
+
+    uint8_t fault_pin = brushless33_get_fault_pin( &motor_ctx );
+    Serial.print( F( "Pin FAULT (activo bajo): " ) );
+    Serial.println( fault_pin ? F( "OK (alto)" ) : F( "FALLA ACTIVA (bajo)" ) );
+
+    uint32_t gate_flt = 0, ctrl_flt = 0;
+    if ( brushless33_read_fault( &motor_ctx, &gate_flt, &ctrl_flt ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C al leer registros de falla." ) );
         return;
     }
-    float t = ( float )( millis( ) - ramp_start_ms ) / ( float )ramp_duration_ms;
-    if ( t >= 1.0f )
+
+    print_hex32( F( "FAULT_STATUS_GATE_DRIVER = " ), gate_flt );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_DRIVER_FLT, F( "DRIVER_FLT" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_BK_FLT,     F( "BK_FLT (freno)" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP,       F( "OCP (sobrecorriente)" ) );
+    print_fault_bit( !( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_NPOR ), F( "NPOR (hubo power-on-reset)" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OVP,       F( "OVP (sobretension)" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OT,        F( "OT (sobretemperatura)" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OTW,       F( "OTW (aviso de temperatura)" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_TSD,       F( "TSD (thermal shutdown)" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_HC,    F( "OCP fase C high-side" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_LC,    F( "OCP fase C low-side" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_HB,    F( "OCP fase B high-side" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_LB,    F( "OCP fase B low-side" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_HA,    F( "OCP fase A high-side" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_LA,    F( "OCP fase A low-side" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_BUCK_OCP,  F( "BUCK_OCP" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_BUCK_UV,   F( "BUCK_UV" ) );
+    print_fault_bit( gate_flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_VCP_UV,    F( "VCP_UV (carga bomba baja)" ) );
+
+    print_hex32( F( "FAULT_STATUS_CONTROLLER = " ), ctrl_flt );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_CONTROLLER_FLT, F( "CONTROLLER_FLT" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_IPD_FREQ_FLT,   F( "IPD_FREQ_FLT" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_IPD_T1_FLT,     F( "IPD_T1_FLT" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_IPD_T2_FLT,     F( "IPD_T2_FLT" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MPET_IPD_FLT,   F( "MPET_IPD_FLT" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MPET_BEMF_FLT,  F( "MPET_BEMF_FLT" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_ABN_SPEED,      F( "ABN_SPEED (velocidad anormal)" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_ABN_BEMF,       F( "ABN_BEMF" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_NO_MTR,         F( "NO_MTR (motor no detectado)" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MTR_LCK,        F( "MTR_LCK (motor bloqueado)" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_LCK_ILIMIT,     F( "LCK_ILIMIT" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_HW_LOCK_ILIMIT, F( "HW_LOCK_ILIMIT" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MTR_UNDER_V,    F( "MTR_UNDER_V" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MTR_OVER_V,     F( "MTR_OVER_V" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_SPEED_LOOP_SAT, F( "SPEED_LOOP_SAT" ) );
+    print_fault_bit( ctrl_flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_CURR_LOOP_SAT,  F( "CURR_LOOP_SAT" ) );
+
+    if ( gate_flt == 0 && ctrl_flt == 0 )
     {
-        t = 1.0f;
-        ramp_active = false;
-    }
-    float duty = ramp_from + ( ramp_to - ramp_from ) * t;
-    brushless33_set_duty_cycle ( &brushless, duty );
-    cur_duty = duty;
-}
-
-static void decode_gate_faults ( uint32_t flt )
-{
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_DRIVER_FLT ) Serial.println( F( "  DRIVER_FLT" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_BK_FLT )     Serial.println( F( "  BK_FLT (freno)" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP )        Serial.println( F( "  OCP (sobrecorriente)" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_NPOR )       Serial.println( F( "  NPOR (reset)" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OVP )        Serial.println( F( "  OVP (sobrevoltaje)" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OT )         Serial.println( F( "  OT (sobre-temperatura)" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OTW )        Serial.println( F( "  OTW (warning OT)" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_TSD )        Serial.println( F( "  TSD (apagado termico)" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_HC )     Serial.println( F( "  OCP_HC" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_LC )     Serial.println( F( "  OCP_LC" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_HB )     Serial.println( F( "  OCP_HB" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_LB )     Serial.println( F( "  OCP_LB" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_HA )     Serial.println( F( "  OCP_HA" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_LA )     Serial.println( F( "  OCP_LA" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OTP_ERR )    Serial.println( F( "  OTP_ERR" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_BUCK_OCP )   Serial.println( F( "  BUCK_OCP" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_BUCK_UV )    Serial.println( F( "  BUCK_UV (bajo voltaje buck)" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_VCP_UV )     Serial.println( F( "  VCP_UV" ) );
-}
-
-static void decode_controller_faults ( uint32_t flt )
-{
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_CONTROLLER_FLT ) Serial.println( F( "  CONTROLLER_FLT" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_IPD_FREQ_FLT )   Serial.println( F( "  IPD_FREQ_FLT" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_IPD_T1_FLT )     Serial.println( F( "  IPD_T1_FLT" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_IPD_T2_FLT )     Serial.println( F( "  IPD_T2_FLT" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_BUS_C_LIM_STAT ) Serial.println( F( "  BUS_C_LIM_STAT" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MPET_IPD_FLT )   Serial.println( F( "  MPET_IPD_FLT" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MPET_BEMF_FLT )  Serial.println( F( "  MPET_BEMF_FLT" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_ABN_SPEED )      Serial.println( F( "  ABN_SPEED (velocidad anormal)" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_ABN_BEMF )       Serial.println( F( "  ABN_BEMF" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_NO_MTR )         Serial.println( F( "  NO_MTR (motor no detectado)" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MTR_LCK )        Serial.println( F( "  MTR_LCK (motor bloqueado)" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_LCK_ILIMIT )     Serial.println( F( "  LCK_ILIMIT" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_HW_LOCK_ILIMIT ) Serial.println( F( "  HW_LOCK_ILIMIT" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MTR_UNDER_V )    Serial.println( F( "  MTR_UNDER_V" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MTR_OVER_V )     Serial.println( F( "  MTR_OVER_V" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_SPEED_LOOP_SAT ) Serial.println( F( "  SPEED_LOOP_SAT" ) );
-    if ( flt & BRUSHLESS33_FAULT_STATUS_CONTROLLER_CURR_LOOP_SAT )  Serial.println( F( "  CURR_LOOP_SAT" ) );
-}
-
-static void print_faults ( void )
-{
-    uint32_t gate = 0;
-    uint32_t controller = 0;
-    brushless33_read_fault ( &brushless, &gate, &controller );
-    Serial.println( F( "Fallas registradas:" ) );
-    Serial.print  ( F( "  Gate driver 0x" ) );
-    Serial.println( gate, HEX );
-    decode_gate_faults ( gate );
-    Serial.print  ( F( "  Controlador 0x" ) );
-    Serial.println( controller, HEX );
-    decode_controller_faults ( controller );
-    if ( ( gate == 0 ) && ( controller == 0 ) )
-    {
-        Serial.println( F( "  (sin fallas)" ) );
+        Serial.println( F( "Sin fallas registradas." ) );
     }
 }
 
-static void print_telemetry ( void )
+static void do_telemetry( void )
 {
-    Serial.print  ( F( "RPM: " ) );
-    Serial.println( brushless33_read_speed_rpm ( &brushless ) );
-    Serial.print  ( F( "Vm:  " ) );
-    Serial.print  ( brushless33_read_vm_voltage ( &brushless ), 2 );
-    Serial.println( F( " V" ) );
-    Serial.print  ( F( "Ibus:" ) );
-    Serial.print  ( brushless33_read_bus_current ( &brushless ), 2 );
-    Serial.println( F( " A" ) );
+    if ( !require_init( ) ) return;
+
+    uint32_t rpm_raw   = brushless33_read_speed_rpm( &motor_ctx );
+    float    vm         = brushless33_read_vm_voltage( &motor_ctx );
+    float    ibus        = brushless33_read_bus_current( &motor_ctx );
+    uint32_t algo_state  = 0;
+    brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_RREG_ALG_VAR_ALGORITHM_STATE, &algo_state );
+
+    Serial.print  ( F( "RPM(motor)= " ) );
+    Serial.print  ( ( int32_t )rpm_raw );
+    Serial.print  ( F( "   VM= " ) );
+    Serial.print  ( vm, 2 );
+    Serial.print  ( F( " V   Ibus= " ) );
+    Serial.print  ( ibus, 3 );
+    Serial.print  ( F( " A   ALGO_STATE= 0x" ) );
+    Serial.println( ( uint16_t )( algo_state & 0xFFFF ), HEX );
 }
 
-static void print_system_info ( void )
+static void do_dump_eeprom( void )
 {
-    uint32_t algo = 0;
-    uint32_t mtr = 0;
-    uint32_t mpet = 0;
+    if ( !require_init( ) ) return;
+
+    struct { uint32_t addr; const __FlashStringHelper *name; } regs[] = {
+        { BRUSHLESS33_EREG_ALG_CFG_ISD_CONFIG,        F( "ISD_CONFIG        " ) },
+        { BRUSHLESS33_EREG_ALG_CFG_REV_DRIVE_CONFIG,  F( "REV_DRIVE_CONFIG  " ) },
+        { BRUSHLESS33_EREG_ALG_CFG_MOTOR_STARTUP1,    F( "MOTOR_STARTUP1    " ) },
+        { BRUSHLESS33_EREG_ALG_CFG_MOTOR_STARTUP2,    F( "MOTOR_STARTUP2    " ) },
+        { BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP1,      F( "CLOSED_LOOP1      " ) },
+        { BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2,      F( "CLOSED_LOOP2 (R/L)" ) },
+        { BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP3,      F( "CLOSED_LOOP3 (Ke) " ) },
+        { BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP4,      F( "CLOSED_LOOP4      " ) },
+        { BRUSHLESS33_EREG_FAULT_CFG_FAULT_CONFIG1,   F( "FAULT_CONFIG1     " ) },
+        { BRUSHLESS33_EREG_FAULT_CFG_FAULT_CONFIG2,   F( "FAULT_CONFIG2     " ) },
+        { BRUSHLESS33_EREG_HW_CFG_PIN_CONFIG,         F( "PIN_CONFIG        " ) },
+        { BRUSHLESS33_EREG_HW_CFG_DEVICE_CONFIG1,     F( "DEVICE_CONFIG1    " ) },
+        { BRUSHLESS33_EREG_HW_CFG_DEVICE_CONFIG2,     F( "DEVICE_CONFIG2    " ) },
+        { BRUSHLESS33_EREG_HW_CFG_PERI_CONFIG1,       F( "PERI_CONFIG1      " ) },
+        { BRUSHLESS33_EREG_HW_CFG_GD_CONFIG1,         F( "GD_CONFIG1        " ) },
+        { BRUSHLESS33_EREG_HW_CFG_GD_CONFIG2,         F( "GD_CONFIG2        " ) },
+    };
+
+    Serial.println( F( "--- Dump EEPROM (ALG_CFG / FAULT_CFG / HW_CFG) ---" ) );
+    for ( uint8_t idx = 0; idx < ( sizeof( regs ) / sizeof( regs[ 0 ] ) ); idx++ )
+    {
+        uint32_t val = 0;
+        err_t err = brushless33_read_reg_32( &motor_ctx, regs[ idx ].addr, &val );
+        Serial.print( regs[ idx ].name );
+        Serial.print( F( " : " ) );
+        if ( err == BRUSHLESS33_OK )
+        {
+            print_hex32( F( "" ), val );
+        }
+        else
+        {
+            Serial.println( F( "ERROR I2C" ) );
+        }
+    }
+
+    // CLOSED_LOOP2 y CLOSED_LOOP3 traen los parametros MPET (R, L, Ke) medidos
+    uint32_t cl2 = 0, cl3 = 0;
+    brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, &cl2 );
+    brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP3, &cl3 );
+    uint8_t motor_res  = ( uint8_t )( ( cl2 >> 8 ) & 0xFF );
+    uint8_t motor_ind  = ( uint8_t )(  cl2         & 0xFF );
+    uint8_t motor_bemf = ( uint8_t )( ( cl3 >> 23 ) & 0xFF );
+    Serial.print( F( "MOTOR_RES (codigo)= 0x" ) );  Serial.println( motor_res, HEX );
+    Serial.print( F( "MOTOR_IND (codigo)= 0x" ) );  Serial.println( motor_ind, HEX );
+    Serial.print( F( "MOTOR_BEMF_CONST (codigo)= 0x" ) ); Serial.println( motor_bemf, HEX );
+}
+
+// =========================================================================
+// Parser de comandos
+// =========================================================================
+static char *skip_spaces( char *p )
+{
+    while ( *p == ' ' ) p++;
+    return p;
+}
+
+static bool parse_hex_u32( const char *s, uint32_t *out )
+{
+    if ( !s || !*s ) return false;
     uint32_t val = 0;
-
-    Serial.println( F( "--- Estado del chip ---" ) );
-    brushless33_read_reg_32 ( &brushless, BRUSHLESS33_RREG_SYS_STATUS_ALGO, &algo );
-    Serial.print  ( F( "ALGO_STATUS 0x" ) );
-    Serial.print  ( algo, HEX );
-    Serial.print  ( F( "  DUTY_CMD=" ) );
-    Serial.print  ( ( ( ( algo >> 4 ) & 0xFFF ) * 100 ) / 4095 );
-    Serial.print  ( F( " %  VOLT_MAG=" ) );
-    Serial.print  ( ( ( ( algo >> 16 ) & 0xFFFF ) * 100 ) / 32768 );
-    Serial.print  ( F( " %  SYS_EN=" ) );
-    Serial.println( ( algo & 0x00000004UL ) ? F( "1" ) : F( "0" ) );
-
-    brushless33_read_reg_32 ( &brushless, REG_MTR_PARAMS, &mtr );
-    Serial.print  ( F( "MTR_PARAMS 0x" ) );
-    Serial.print  ( mtr, HEX );
-    Serial.print  ( F( "  R=" ) );
-    Serial.print  ( ( mtr >> 24 ) & 0xFF );
-    Serial.print  ( F( "  BEMF=" ) );
-    Serial.print  ( ( mtr >> 16 ) & 0xFF );
-    Serial.print  ( F( "  L=" ) );
-    Serial.println( ( mtr >> 8 ) & 0xFF );
-
-    brushless33_read_reg_32 ( &brushless, BRUSHLESS33_RREG_SYS_STATUS_ALGO_MPET, &mpet );
-    Serial.print  ( F( "MPET_STATUS 0x" ) );
-    Serial.print  ( mpet, HEX );
-    Serial.print  ( F( "  R=" ) );
-    Serial.print  ( ( mpet >> 28 ) & 0xF, HEX );
-    Serial.print  ( F( "  L=" ) );
-    Serial.print  ( ( mpet >> 24 ) & 0xF, HEX );
-    Serial.print  ( F( "  KE=" ) );
-    Serial.print  ( ( mpet >> 20 ) & 0xF, HEX );
-    Serial.print  ( F( "  MECH=" ) );
-    Serial.println( ( mpet >> 16 ) & 0xF, HEX );
-
-    Serial.println( F( "Config leida (debe coincidir con defaults):" ) );
-    brushless33_read_reg_32 ( &brushless, BRUSHLESS33_EREG_HW_CFG_PIN_CONFIG, &val );
-    Serial.print  ( F( "  PIN_CONFIG 0x" ) );
-    Serial.println( val, HEX );
-    brushless33_read_reg_32 ( &brushless, BRUSHLESS33_EREG_HW_CFG_PERI_CONFIG1, &val );
-    Serial.print  ( F( "  PERI_CONFIG1 0x" ) );
-    Serial.println( val, HEX );
-    brushless33_read_reg_32 ( &brushless, BRUSHLESS33_EREG_HW_CFG_DEVICE_CONFIG2, &val );
-    Serial.print  ( F( "  DEVICE_CONFIG2 0x" ) );
-    Serial.println( val, HEX );
-    brushless33_read_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_ISD_CONFIG, &val );
-    Serial.print  ( F( "  ISD_CONFIG 0x" ) );
-    Serial.println( val, HEX );
-
-    Serial.print  ( F( "  Pin FAULT: " ) );
-    Serial.println( brushless33_get_fault_pin ( &brushless ) ? F( "alto (ok)" ) : F( "BAJO (falla!)" ) );
-    print_telemetry( );
-}
-
-static void print_status ( void )
-{
-    Serial.println( F( "Estado:" ) );
-    Serial.print  ( F( "  Motor: " ) );
-    Serial.println( motor_running ? F( "en marcha" ) : F( "detenido" ) );
-    Serial.print  ( F( "  Duty: " ) );
-    Serial.print  ( ( int )( cur_duty * 100.0f ) );
-    Serial.println( F( " %" ) );
-    Serial.print  ( F( "  Direccion: " ) );
-    Serial.println( dir_cw ? F( "CW" ) : F( "CCW" ) );
-    Serial.print  ( F( "  Freno: " ) );
-    Serial.println( brake_on ? F( "ACTIVADO" ) : F( "liberado" ) );
-    Serial.print  ( F( "  Pin FAULT: " ) );
-    Serial.println( brushless33_get_fault_pin ( &brushless ) ? F( "alto (ok)" ) : F( "BAJO (falla!)" ) );
-    Serial.print  ( F( "  Rampa: " ) );
-    Serial.println( ramp_active ? F( "en curso" ) : F( "inactiva" ) );
-}
-
-static void save_config_to_eeprom ( void )
-{
-    Serial.println( F( "Guardando configuracion en EEPROM..." ) );
-    // Escribir la clave de acceso EEPROM_WRITE (0x80000000) + key 0xA5 (0x0A500000)
-    if ( brushless33_write_reg_32 ( &brushless, BRUSHLESS33_RREG_DEV_CTRL, 0x8A500000ul ) == BRUSHLESS33_OK )
+    while ( *s )
     {
-        delay ( 100 );
-        Serial.println( F( "Configuracion grabada en EEPROM (permanente)" ) );
+        char c = *s;
+        uint8_t nib;
+        if ( c >= '0' && c <= '9' )      nib = c - '0';
+        else if ( c >= 'a' && c <= 'f' ) nib = c - 'a' + 10;
+        else if ( c >= 'A' && c <= 'F' ) nib = c - 'A' + 10;
+        else if ( c == ' ' ) break;
+        else return false;
+        val = ( val << 4 ) | nib;
+        s++;
     }
-    else
-    {
-        Serial.println( F( "ERROR: fallo I2C al grabar en EEPROM" ) );
-    }
+    *out = val;
+    return true;
 }
 
-static void configure_max_speed_rpm ( uint32_t rpm_target )
+static void handle_command( char *line )
 {
-    // RPM mecanicas -> Hz electricos: Hz = (RPM / 60) * POLE_PAIRS.
-    // LSB de MAX_SPEED = 1/6 Hz, registro de 14 bits (CLOSED_LOOP4).
-    float speed_hz = ( ( float ) rpm_target / 60.0f ) * ( float ) POLE_PAIRS;
-    uint32_t reg_val = ( uint32_t )( speed_hz * 6.0f );
-    if ( reg_val > 0x3FFF )
+    line = skip_spaces( line );
+    if ( *line == '\0' ) return;
+
+    char cmd = line[ 0 ];
+    char *rest = skip_spaces( line + 1 );
+
+    switch ( cmd )
     {
-        reg_val = 0x3FFF;
-    }
-
-    Serial.print  ( F( "MAX_SPEED: " ) );
-    Serial.print  ( rpm_target );
-    Serial.print  ( F( " RPM (" ) );
-    Serial.print  ( speed_hz, 2 );
-    Serial.print  ( F( " Hz elec, reg 0x" ) );
-    Serial.print  ( reg_val, HEX );
-    Serial.println( F( " )" ) );
-
-    uint32_t cl4_val = 0;
-    if ( brushless33_read_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP4, &cl4_val ) == BRUSHLESS33_OK )
-    {
-        cl4_val = ( cl4_val & ~0x3FFFul ) | reg_val;
-        if ( brushless33_write_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP4, cl4_val ) == BRUSHLESS33_OK )
-        {
-            Serial.println( F( "  CLOSED_LOOP4 (MAX_SPEED) actualizado en shadow" ) );
-        }
-    }
-}
-
-static void write_manual_resistance ( uint8_t res_code )
-{
-    uint32_t cl2_val = 0;
-    if ( brushless33_read_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, &cl2_val ) == BRUSHLESS33_OK )
-    {
-        cl2_val = ( cl2_val & ~BRUSHLESS33_CLOSED_LOOP2_MOTOR_RES_MASK ) | ( ( uint32_t ) res_code << 8 );
-        if ( brushless33_write_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, cl2_val ) == BRUSHLESS33_OK )
-        {
-            Serial.print  ( F( "MOTOR_RES inyectado en shadow: 0x" ) );
-            Serial.println( res_code, HEX );
-        }
-    }
-}
-
-static void write_manual_inductance ( uint8_t ind_code )
-{
-    uint32_t cl2_val = 0;
-    if ( brushless33_read_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, &cl2_val ) == BRUSHLESS33_OK )
-    {
-        cl2_val = ( cl2_val & ~BRUSHLESS33_CLOSED_LOOP2_MOTOR_IND_MASK ) | ( uint32_t ) ind_code;
-        if ( brushless33_write_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, cl2_val ) == BRUSHLESS33_OK )
-        {
-            Serial.print  ( F( "MOTOR_IND inyectado en shadow: 0x" ) );
-            Serial.println( ind_code, HEX );
-        }
-    }
-}
-
-static void write_manual_bemf ( uint8_t bemf_code )
-{
-    uint32_t cl3_val = 0;
-    if ( brushless33_read_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP3, &cl3_val ) == BRUSHLESS33_OK )
-    {
-        cl3_val = ( cl3_val & ~BRUSHLESS33_CLOSED_LOOP3_MOTOR_BEMF_CONST_MASK ) | ( ( uint32_t ) bemf_code << 23 );
-        if ( brushless33_write_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP3, cl3_val ) == BRUSHLESS33_OK )
-        {
-            Serial.print  ( F( "MOTOR_BEMF_CONST inyectado en shadow: 0x" ) );
-            Serial.println( bemf_code, HEX );
-        }
-    }
-}
-
-static void print_help ( void )
-{
-    Serial.println( F( "--- Menu Brushless 33 (MCF8316A) ---" ) );
-    Serial.println( F( "[ Control de motor ]" ) );
-    Serial.println( F( "  1      arrancar motor (rampa 0->100 % en 8 s)" ) );
-    Serial.println( F( "  0      detener motor (rampa de 3 s)" ) );
-    Serial.println( F( "  d<n>   duty directo 0-100 % (ej. d25)" ) );
-    Serial.println( F( "  r<n>   rampa al n % en 5 s (ej. r50)" ) );
-    Serial.println( F( "  w      direccion CW" ) );
-    Serial.println( F( "  c      direccion CCW" ) );
-    Serial.println( F( "  b      alternar freno (brake)" ) );
-    Serial.println( F( "[ Telemetria y diagnostico ]" ) );
-    Serial.println( F( "  t      telemetria (RPM, Vm, Ibus)" ) );
-    Serial.println( F( "  p      alternar streaming continuo (Serial Plotter)" ) );
-    Serial.println( F( "  i      info completa del chip (DUTY_CMD, VOLT_MAG, MPET, config)" ) );
-    Serial.println( F( "  s      estado general" ) );
-    Serial.println( F( "  f      leer y decodificar fallas" ) );
-    Serial.println( F( "  x      limpiar fallas" ) );
-    Serial.println( F( "[ Ajuste FOC y memoria ]" ) );
-    Serial.println( F( "  m      auto-configuracion MPET (calibrar motor, 5-10 s)" ) );
-    Serial.println( F( "  v<n>   velocidad maxima MAX_SPEED en RPM (ej. v3500)" ) );
-    Serial.println( F( "  e      grabar configuracion en EEPROM (permanente)" ) );
-    Serial.println( F( "  R<hex> inyectar Resistencia MOTOR_RES (ej. R0xA0)" ) );
-    Serial.println( F( "  L<hex> inyectar Inductancia MOTOR_IND (ej. L0x08)" ) );
-    Serial.println( F( "  K<hex> inyectar BEMF MOTOR_BEMF_CONST (ej. K0x25)" ) );
-    Serial.println( F( "[ Acceso de bajo nivel ]" ) );
-    Serial.println( F( "  g<hex> leer registro 32-bit (ej. gE4, gA4, g80)" ) );
-    Serial.println( F( "  h      ayuda (esto)" ) );
-}
-
-static void handle_command ( char *cmd )
-{
-    char c = tolower ( ( unsigned char )cmd[ 0 ] );
-    int val = atoi ( cmd + 1 );
-    float duty;
-
-    switch ( c )
-    {
-        case 'h':
-            print_help( );
+        case 'h': case 'H': case '?':
+            if ( cmd == '?' ) { print_status_line( ); }
+            else              { print_menu( ); }
             break;
 
-        case '1':
-            start_motor( );
+        case 'i': case 'I':
+            do_init( );
             break;
 
-        case '0':
-            stop_motor( );
+        case 'd': case 'D':
+            do_default_cfg( );
             break;
 
-        case 'd':
-            duty = val / 100.0f;
-            Serial.print( F( "Duty directo: " ) );
-            Serial.print( ( int )( duty * 100.0f ) );
-            Serial.println( F( " %" ) );
-            set_duty_direct ( duty );
+        case 'm': case 'M':
+            do_mpet( );
             break;
 
-        case 'r':
-            if ( ( val < 0 ) || ( val > 100 ) )
+        case 's': case 'S':
+            do_start( );
+            break;
+
+        case 'x': case 'X':
+            do_stop( );
+            break;
+
+        case 'v': case 'V':
+        {
+            float pct = atof( rest );
+            do_set_duty( pct );
+            break;
+        }
+
+        case '+':
+            do_set_duty( ( g_duty * 100.0f ) + 5.0f );
+            break;
+
+        case '-':
+            do_set_duty( ( g_duty * 100.0f ) - 5.0f );
+            break;
+
+        case 'f': case 'F':
+            if ( rest[ 0 ] == 'w' || rest[ 0 ] == 'W' )      do_dir_set( BRUSHLESS33_DIR_CW );
+            else if ( rest[ 0 ] == 'c' || rest[ 0 ] == 'C' ) do_dir_set( BRUSHLESS33_DIR_CCW );
+            else                                              do_dir_toggle( );
+            break;
+
+        case 'b': case 'B':
+            do_brake( true );
+            break;
+
+        case 'r': case 'R':
+            do_brake( false );
+            break;
+
+        case 'c': case 'C':
+            do_clear_fault( );
+            break;
+
+        case 't': case 'T':
+            do_read_faults( );
+            break;
+
+        case 'l': case 'L':
+            do_telemetry( );
+            break;
+
+        case 'k': case 'K':
+            g_monitor_mode = !g_monitor_mode;
+            Serial.print( F( "Monitor continuo: " ) );
+            Serial.println( g_monitor_mode ? F( "ACTIVADO" ) : F( "DESACTIVADO" ) );
+            break;
+
+        case 'e': case 'E':
+            do_dump_eeprom( );
+            break;
+
+        case 'w': case 'W':
+        {
+            if ( !require_init( ) ) break;
+            char *tok_addr = strtok( rest, " " );
+            char *tok_data = strtok( NULL, " " );
+            uint32_t addr, data;
+            if ( tok_addr && tok_data &&
+                 parse_hex_u32( tok_addr, &addr ) &&
+                 parse_hex_u32( tok_data, &data ) )
             {
-                Serial.println( F( "r<n>: n debe estar entre 0 y 100" ) );
-            }
-            else
-            {
-                float to = val / 100.0f;
-                if ( to == 0.0f )
+                err_t err = brushless33_write_reg_32( &motor_ctx, addr, data );
+                if ( err == BRUSHLESS33_OK )
                 {
-                    stop_motor( );
+                    Serial.println( F( "Escritura OK." ) );
                 }
                 else
                 {
-                    begin_ramp ( cur_duty, to, 5000UL );
-                    motor_running = true;
-                    Serial.println( F( "Rampa iniciada" ) );
+                    Serial.println( F( "Error I2C en escritura." ) );
                 }
             }
-            break;
-
-        case 'w':
-            brushless33_set_direction ( &brushless, BRUSHLESS33_DIR_CW );
-            dir_cw = true;
-            Serial.println( F( "Direccion: CW" ) );
-            break;
-
-        case 'c':
-            brushless33_set_direction ( &brushless, BRUSHLESS33_DIR_CCW );
-            dir_cw = false;
-            Serial.println( F( "Direccion: CCW" ) );
-            break;
-
-        case 'b':
-            brake_on = !brake_on;
-            if ( brake_on )
-            {
-                brushless33_pull_brake ( &brushless );
-                Serial.println( F( "Freno: ACTIVADO" ) );
-            }
             else
             {
-                brushless33_release_brake ( &brushless );
-                Serial.println( F( "Freno: liberado" ) );
-            }
-            break;
-
-        case 'f':
-            print_faults( );
-            break;
-
-        case 'x':
-            brushless33_clear_fault ( &brushless );
-            Serial.println( F( "Fallas limpiadas" ) );
-            break;
-
-        case 'm':
-            ramp_active = false;
-            motor_running = false;
-            cur_duty = 0.0f;
-            brushless33_run_auto_mpet ( &brushless );
-            cur_duty = 0.0f;   // la rutina apaga el PWM al terminar
-            break;
-
-        case 'e':
-            save_config_to_eeprom( );
-            break;
-
-        case 't':
-            print_telemetry( );
-            break;
-
-        case 'p':
-            tele_stream = !tele_stream;
-            if ( tele_stream )
-            {
-                Serial.println( F( "Streaming de telemetria: activo (RPM,Vm,ImA)" ) );
-            }
-            else
-            {
-                Serial.println( F( "Streaming de telemetria: detenido" ) );
-            }
-            break;
-
-        case 'i':
-            print_system_info( );
-            break;
-
-        case 'g':
-        {
-            uint32_t addr = ( uint32_t ) strtoul ( cmd + 1, NULL, 16 );
-            uint32_t val = 0;
-            if ( brushless33_read_reg_32 ( &brushless, addr, &val ) == BRUSHLESS33_OK )
-            {
-                Serial.print( F( "Reg 0x" ) );
-                Serial.print( addr, HEX );
-                Serial.print( F( " = 0x" ) );
-                Serial.println( val, HEX );
-            }
-            else
-            {
-                Serial.println( F( "Error leyendo registro (I2C fallo o CRC)" ) );
+                Serial.println( F( "Uso: w <addr_hex> <data_hex>  (ej: w 00088 1C9981B4)" ) );
             }
             break;
         }
 
-        case 'v':
-            if ( val > 0 )
+        case 'g': case 'G':
+        {
+            if ( !require_init( ) ) break;
+            char *tok_addr = strtok( rest, " " );
+            uint32_t addr, data = 0;
+            if ( tok_addr && parse_hex_u32( tok_addr, &addr ) )
             {
-                configure_max_speed_rpm ( ( uint32_t ) val );
+                err_t err = brushless33_read_reg_32( &motor_ctx, addr, &data );
+                if ( err == BRUSHLESS33_OK )
+                {
+                    print_hex32( F( "Valor = " ), data );
+                }
+                else
+                {
+                    Serial.println( F( "Error I2C en lectura." ) );
+                }
             }
             else
             {
-                Serial.println( F( "v<n>: ingresa RPM validas (ej. v3500)" ) );
+                Serial.println( F( "Uso: g <addr_hex>  (ej: g 000E4)" ) );
             }
             break;
-
-        case 's':
-            print_status( );
-            break;
+        }
 
         default:
-            // Accesos rapidos de inyeccion manual FOC (primera letra en mayuscula)
-            if ( cmd[ 0 ] == 'R' )
-            {
-                write_manual_resistance ( ( uint8_t ) strtoul ( cmd + 1, NULL, 16 ) );
-            }
-            else if ( cmd[ 0 ] == 'L' )
-            {
-                write_manual_inductance ( ( uint8_t ) strtoul ( cmd + 1, NULL, 16 ) );
-            }
-            else if ( cmd[ 0 ] == 'K' )
-            {
-                write_manual_bemf ( ( uint8_t ) strtoul ( cmd + 1, NULL, 16 ) );
-            }
-            else
-            {
-                Serial.print( F( "Comando desconocido: " ) );
-                Serial.println( cmd );
-                print_help( );
-            }
+            Serial.print( F( "Comando desconocido: '" ) );
+            Serial.print( cmd );
+            Serial.println( F( "'  (use 'h' para ayuda)" ) );
             break;
     }
 }
 
-void setup ( void )
+// =========================================================================
+// setup / loop
+// =========================================================================
+void setup( void )
 {
-    Serial.begin ( 115200 );
-    delay ( 200 );
+    Serial.begin( 115200 );
+    while ( !Serial ) { ; }
 
-    brushless33_cfg_t cfg;
-    brushless33_cfg_setup ( &cfg );
-    BRUSHLESS33_MAP_PINS ( cfg, A5, A4, PIN_BRAKE, PIN_DIR, PIN_SPEED, PIN_FAULT );
-
-    if ( brushless33_init ( &brushless, &cfg ) != BRUSHLESS33_OK )
-    {
-        Serial.println( F( "ERROR: fallo brushless33_init" ) );
-        for ( ; ; ) ;
-    }
-    Serial.println( F( "Driver inicializado" ) );
-
-    // Despertar el chip antes de configurarlo: si el pin SPEED queda en LOW,
-    // el MCF8316A entra en sleep a los ~20 ms y deshabilita el bus I2C, con lo
-    // que los writes de default_cfg fallarian y quedaria en config de fabrica.
-    brushless33_set_duty_cycle ( &brushless, 0.5f );
-    brushless33_pwm_start ( &brushless );
-    delay ( 100 );
-    brushless33_set_duty_cycle ( &brushless, 0.0f );
-    
-    if ( brushless33_default_cfg ( &brushless ) != BRUSHLESS33_OK )
-    {
-        Serial.println( F( "ERROR: fallo brushless33_default_cfg (revisar I2C/alimentacion)" ) );
-    }
-    else
-    {
-        Serial.println( F( "Configuracion por defecto aplicada" ) );
-    }
-
-    print_help( );
+    delay( 300 );
+    print_menu( );
+    Serial.println( F( "Listo. Escriba 'i' para inicializar el driver." ) );
 }
 
-static char cmd_buf[ 24 ];
-static uint8_t cmd_len = 0;
-
-void loop ( void )
+void loop( void )
 {
+    // --- Lectura no bloqueante de linea serial ---
     while ( Serial.available( ) > 0 )
     {
-        char ch = Serial.read( );
-        if ( ( ch == '\n' ) || ( ch == '\r' ) )
+        char c = ( char )Serial.read( );
+        if ( c == '\r' ) continue;
+        if ( c == '\n' )
         {
-            if ( cmd_len > 0 )
-            {
-                cmd_buf[ cmd_len ] = '\0';
-                handle_command ( cmd_buf );
-                cmd_len = 0;
-            }
+            g_line[ g_line_len ] = '\0';
+            handle_command( g_line );
+            g_line_len = 0;
         }
-        else if ( cmd_len < sizeof ( cmd_buf ) - 1 )
+        else if ( g_line_len < ( sizeof( g_line ) - 1 ) )
         {
-            cmd_buf[ cmd_len++ ] = ch;
+            g_line[ g_line_len++ ] = c;
         }
     }
 
-    if ( motor_running && ( brushless33_get_fault_pin ( &brushless ) == 0 ) )
+    // --- Aviso automatico si el pin FAULT cae mientras el motor gira ---
+    static uint8_t last_fault_pin = 1;
+    if ( g_initialized )
     {
-        Serial.println( F( "!!! FALLA: pin FAULT en bajo -> motor detenido" ) );
-        brushless33_set_duty_cycle ( &brushless, 0.0f );
-        cur_duty = 0.0f;
-        ramp_active = false;
-        motor_running = false;
-        print_faults( );
+        uint8_t fp = brushless33_get_fault_pin( &motor_ctx );
+        if ( fp == 0 && last_fault_pin == 1 )
+        {
+            Serial.println( F( "!!! FAULT detectado (pin bajo). Use 't' para diagnosticar." ) );
+        }
+        last_fault_pin = fp;
     }
 
-    if ( motor_running && !ramp_active && ( millis( ) - wake_start_ms ) >= WAKE_MS )
+    // --- Monitor continuo opcional ---
+    if ( g_monitor_mode && g_initialized )
     {
-        begin_ramp ( WAKE_DUTY, 1.0f, RAMP_MS );
-    }
-
-    update_ramp( );
-
-    if ( tele_stream && ( millis( ) - last_tele_ms ) >= 100UL )
-    {
-        last_tele_ms = millis( );
-        Serial.print  ( brushless33_read_speed_rpm ( &brushless ) );
-        Serial.print  ( F( "," ) );
-        Serial.print  ( brushless33_read_vm_voltage ( &brushless ), 2 );
-        Serial.print  ( F( "," ) );
-        Serial.println( brushless33_read_bus_current ( &brushless ) * 1000.0f, 1 );
+        uint32_t now = millis( );
+        if ( ( now - g_last_monitor ) >= MONITOR_PERIOD_MS )
+        {
+            g_last_monitor = now;
+            do_telemetry( );
+        }
     }
 }
+
+// ------------------------------------------------------------------------ END
