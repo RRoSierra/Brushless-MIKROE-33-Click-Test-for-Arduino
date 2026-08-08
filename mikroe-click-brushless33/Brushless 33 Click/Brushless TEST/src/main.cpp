@@ -1,9 +1,10 @@
 /*!
- *  @file main.cpp
- *  @brief Código principal de control y depuración UART definitivo para el módulo 
+ *  @file main-v2.cpp
+ *  @brief Código principal de control y depuración UART definitivo (v3.0.0) para el módulo 
  *  Brushless 33 Click (MCF8316A) de MikroElektronika con ATmega328P (Arduino Nano).
- *  @details Optimizado y corregido para evitar bloqueos del MPET, lecturas fantasmas
- *  de telemetría en formato IQ y desincronización en lazo cerrado.
+ *  @details Optimizado y corregido de forma definitiva para evitar el fallo por falta de inicialización 
+ *  de hardware en setup(), resolver bloqueos lógicos del MPET en MOTOR_BRAKE (0x11), corregir lecturas 
+ *  IQ de telemetría (frecuencias, voltajes y corrientes) e incorporar watchdog I2C de reconexión.
  */
 
 #include <Arduino.h>
@@ -29,7 +30,7 @@
 #define RAMP_DOWN_MS 3000UL // Rampa por defecto de parada (100% -> 0% en 3 segundos)
 
 // ============================================================================
-// PARÁMETROS DE CONEXIÓN I2C ROBUSTA (detección y reconexión automática)
+// PARÁMETROS DE CONEXIÓN I2C ROBUSTA (Detección y watchdog automático)
 // ============================================================================
 #define WAKE_MS          100UL   // Duración del pulso PWM de despertar del MCF8316A
 #define WAKE_DUTY_HIGH   0.5f    // Duty del pulso de despertar (50% garantiza que salga de sleep)
@@ -89,47 +90,49 @@ void setup(void) {
 
     Serial.println(F("\n========================================================"));
     Serial.println(F("||   SISTEMA DE CONTROL DE RESONANCIA DE CUERDA       ||"));
-    Serial.println(F("||        DRIVERT MCF8316A - BRUSHLESS 33 CLICK       ||"));
+    Serial.println(F("||        DRIVER MCF8316A - BRUSHLESS 33 CLICK        ||"));
     Serial.println(F("========================================================"));
 
-    // Inicializar pines lógicos críticos
+    // 1. Inicializar pines lógicos críticos locales
     pinMode(PIN_FAULT, INPUT_PULLUP);
     pinMode(PIN_DRVOFF, OUTPUT);
     digitalWrite(PIN_DRVOFF, LOW); // ¡CRÍTICO! Habilitar compuertas del puente H de potencia
+    
+    pinMode(PIN_BRAKE, OUTPUT);
+    digitalWrite(PIN_BRAKE, LOW);  // Freno desactivado por defecto
+    
+    pinMode(PIN_DIR, OUTPUT);
+    digitalWrite(PIN_DIR, HIGH);   // Dirección CW por defecto
 
-    // Configuración del objeto de configuración de la librería
+    // 2. Inicializar biblioteca Wire para comunicaciones I2C
+    Wire.begin();
+    Wire.setClock(400000); // Forzar comunicación I2C rápida a 400 kHz
+
+    // 3. Configurar objeto de inicialización de la biblioteca
     brushless33_cfg_t cfg;
     brushless33_cfg_setup(&cfg);
     cfg.speed = PIN_SPEED;
     cfg.brake = PIN_BRAKE;
     cfg.dir = PIN_DIR;
     cfg.fault = PIN_FAULT;
-    cfg.i2c_address = 0x60; // Dirección I2C predeterminada del MCF8316A
-    cfg.i2c_speed = BRUSHLESS33_I2C_FAST; // 400 kHz (si se deja STANDARD, init fuerza 100 kHz)
+    cfg.i2c_address = 0x60; // Dirección I2C predeterminada del chip MCF8316A en Brushless 33 Click
 
-    // Inicializar el driver físico y Wire I2C
-    Wire.begin();
-    Wire.setClock(400000); // Forzar comunicación I2C rápida a 400 kHz
-
-    brushless33_init(&brushless, &cfg);
-
-    // ===== CONEXIÓN CON DETECCIÓN REAL Y REINTENTOS =====
-    // Si el pin SPEED queda en LOW, el MCF8316A entra en sleep a los ~20 ms y
-    // deshabilita el bus I2C. connect_chip() lo despierta con un pulso PWM y
-    // verifica con una lectura real; si falla, reintenta. Ya no hay while(1):
-    // el watchdog del bucle principal seguirá reintentando la reconexión.
-    Serial.println(F("Conectando con el MCF8316A (despertar + probe I2C)..."));
-    chip_ok = connect_chip(true);
-    if (chip_ok) {
-        Serial.println(F("Conexión I2C establecida: MCF8316A respondiendo a 400 kHz con CRC."));
+    // 4. Intentar inicializar la comunicación y estructura de control del driver
+    if (brushless33_init(&brushless, &cfg) == BRUSHLESS33_OK) {
+        Serial.println(F("Estructura del controlador inicializada correctamente."));
     } else {
-        Serial.println(F("¡NO se pudo conectar con el MCF8316A!"));
-        Serial.println(F("El sistema reintentará la conexión automáticamente cada 2 s."));
+        Serial.println(F("¡Aviso! Falló la inicialización local del driver (verificar pines)."));
     }
 
-    // Asegurar que partimos con motor apagado y frenos desactivados por hardware
-    brushless33_set_duty_cycle(&brushless, 0.0f);
-    brushless33_release_brake(&brushless);
+    // 5. Lanzar primer ciclo de conexión con reintentos
+    Serial.println(F("Conectando con el MCF8316A (despertar + probe I2C)..."));
+    if (connect_chip(true)) {
+        chip_ok = true;
+        Serial.println(F(">> MCF8316A CONECTADO y configurado con parámetros por defecto."));
+    } else {
+        chip_ok = false;
+        Serial.println(F("¡Aviso! Chip no responde en el arranque. El watchdog intentará reconectar en loop()."));
+    }
 
     print_help();
 }
@@ -138,13 +141,13 @@ void setup(void) {
 // BUCLE DE EJECUCIÓN PRINCIPAL (Máquina de rampa y procesamiento de comandos)
 // ============================================================================
 void loop(void) {
-    // 0. Watchdog de conexión I2C: detecta pérdida del enlace y reconecta solo
+    // 0. Watchdog de conexión I2C: detecta pérdida del enlace y reconecta de forma automática
     if (millis() - last_check_ms >= RECONNECT_CHECK_MS) {
         last_check_ms = millis();
         if (chip_ok) {
             if (!chip_probe()) {
                 chip_ok = false;
-                Serial.println(F("!! Conexión I2C PERDIDA. Parando motor y reintentando..."));
+                Serial.println(F("!! Conexión I2C PERDIDA. Deteniendo motor y entrando a modo reconexión..."));
                 motor_running = false;
                 ramp_active = false;
                 cur_duty = 0.0f;
@@ -155,12 +158,12 @@ void loop(void) {
                 chip_ok = true;
                 Serial.println(F(">> MCF8316A RECONECTADO y reconfigurado."));
             } else {
-                Serial.println(F(".. Reintento de conexión fallido; se seguirá intentando."));
+                Serial.println(F(".. Reintento de conexión fallido; se seguirá intentando en 2 segundos."));
             }
         }
     }
 
-    // 1. Procesar rampa de velocidad analógica activa
+    // 1. Procesar rampa de velocidad activa
     if (ramp_active) {
         unsigned long elapsed = millis() - ramp_start_ms;
         if (elapsed >= ramp_duration_ms) {
@@ -227,7 +230,7 @@ void loop(void) {
                             cur_duty = (float)val_dec / 100.0f;
                             brushless33_set_duty_cycle(&brushless, cur_duty);
                             motor_running = (cur_duty > 0.0f);
-                            Serial.print(F("Fijando Duty ciclo directo a: "));
+                            Serial.print(F("Fijando Duty directo a: "));
                             Serial.print(val_dec);
                             Serial.println(F("%"));
                         } else {
@@ -262,7 +265,7 @@ void loop(void) {
                         brake_on = !brake_on;
                         if (brake_on) {
                             digitalWrite(PIN_BRAKE, HIGH);
-                            Serial.println(F("FRENO DE HARDWARE ACTIVADO."));
+                            Serial.println(F("FRENO DE HARDWARE ACTIVADO (Short-Circuit)."));
                         } else {
                             digitalWrite(PIN_BRAKE, LOW);
                             Serial.println(F("Freno de hardware liberado."));
@@ -272,15 +275,11 @@ void loop(void) {
                         print_faults();
                         break;
                     case 'x':
-                        brushless33_clear_fault(&brushless);
-                        Serial.println(F("Registros de falla limpiados. Pin nFAULT restablecido."));
-                        break;
-                    case 'z':
-                        chip_ok = connect_chip(true);
                         if (chip_ok) {
-                            Serial.println(F("Conexión I2C verificada/reestablecida con el MCF8316A."));
+                            brushless33_clear_fault(&brushless);
+                            Serial.println(F("Registros de falla limpiados. Pin nFAULT restablecido."));
                         } else {
-                            Serial.println(F("No se pudo reconectar con el MCF8316A."));
+                            Serial.println(F("[AVISO] Chip desconectado, no se pueden limpiar fallas."));
                         }
                         break;
                     case 'm':
@@ -306,6 +305,15 @@ void loop(void) {
                         break;
                     case 's':
                         print_status();
+                        break;
+                    case 'z': // Forzar reconexión manual I2C
+                        Serial.println(F("Forzando reconexión manual I2C..."));
+                        chip_ok = connect_chip(true);
+                        if (chip_ok) {
+                            Serial.println(F(">> CONEXIÓN EXITOSA. Chip activo."));
+                        } else {
+                            Serial.println(F(">> FALLO en reconexión manual."));
+                        }
                         break;
                     case 'g': // Leer registro directo de 32 bits (ej: g80)
                         if (cmd_len > 1) {
@@ -349,19 +357,21 @@ void loop(void) {
 }
 
 // ============================================================================
-// GESTIÓN DE CONEXIÓN I2C (despertar, detección y reconexión automática)
+// GESTIÓN DE CONEXIÓN I2C (Despertar, detección y watchdog automático)
 // ============================================================================
-
 static void wake_chip(void) {
+    // Generar un pulso PWM en el pin SPEED para sacar al driver del modo Sleep/Standby
+    // El chip requiere VSPEED > VDIG_IH durante un tiempo mínimo tWAKE de 3-5 ms
     brushless33_set_duty_cycle(&brushless, WAKE_DUTY_HIGH);
     brushless33_pwm_start(&brushless);
     delay(WAKE_MS);
     brushless33_set_duty_cycle(&brushless, 0.0f);
-    delay(20);
+    delay(20); 
 }
 
 static bool chip_probe(void) {
     uint32_t val = 0;
+    // Intentamos leer un registro de configuración básico (ISD_CONFIG) para validar direccionamiento I2C
     return brushless33_read_reg_32(&brushless, BRUSHLESS33_EREG_ALG_CFG_ISD_CONFIG, &val) == BRUSHLESS33_OK;
 }
 
@@ -370,28 +380,31 @@ static bool connect_chip(bool apply_default_cfg) {
     for (attempt = 1; attempt <= CONNECT_ATTEMPTS; attempt++) {
         wake_chip();
         if (!chip_probe()) {
-            Serial.print(F("  Intento ")); Serial.print(attempt);
+            Serial.print(F("  Intento "));
+            Serial.print(attempt);
             Serial.println(F(": chip no responde (dormido o sin alimentación)."));
             delay(CONNECT_RETRY_DELAY_MS);
             continue;
         }
+
+        // Si el chip responde, aplicamos la configuración por defecto
         if (apply_default_cfg) {
             if (brushless33_default_cfg(&brushless) != BRUSHLESS33_OK || !chip_probe()) {
-                Serial.print(F("  Intento ")); Serial.print(attempt);
+                Serial.print(F("  Intento "));
+                Serial.print(attempt);
                 Serial.println(F(": default_cfg falló la verificación; reintentando..."));
                 delay(CONNECT_RETRY_DELAY_MS);
                 continue;
             }
         }
-        return true;
+        return true; // Conexión y configuración completadas con éxito
     }
-    return false;
+    return false; // El chip falló todos los reintentos
 }
 
 // ============================================================================
 // CONTROL DE ARRANQUE / PARADA Y MÁQUINA DE RAMPA
 // ============================================================================
-
 static void begin_ramp(float from, float to, unsigned long duration_ms) {
     ramp_from = from;
     ramp_to = to;
@@ -401,15 +414,19 @@ static void begin_ramp(float from, float to, unsigned long duration_ms) {
 }
 
 static void start_motor(void) {
+    if (!chip_ok) {
+        Serial.println(F("[ERROR] No se puede arrancar el motor porque el chip no responde por I2C."));
+        return;
+    }
     if (motor_running) {
         Serial.println(F("El motor ya se encuentra en marcha."));
         return;
     }
-    // Si el duty actual es 0, aplicar primero el ciclo de despertar del driver
+    // Si el duty actual es 0, aplicar primero el ciclo de despertar lúdico
     if (cur_duty == 0.0f) {
         brushless33_set_duty_cycle(&brushless, WAKE_DUTY);
         cur_duty = WAKE_DUTY;
-        delay(300); // Tiempo para que el chip salga de sleep
+        delay(300); // Tiempo para que el chip salga de sleep de forma estable
     }
     Serial.println(F("Arrancando motor: rampa inicial suave hacia 100% en 8 segundos."));
     begin_ramp(cur_duty, 1.0f, RAMP_MS);
@@ -429,6 +446,11 @@ static void stop_motor(void) {
 // EJECUCIÓN DEL MPET DE FORMA SECTORIZADA Y TOLERANTE A RUIDO (SOLUCIÓN PROYECTO)
 // ============================================================================
 static void run_mpet_calibration(void) {
+    if (!chip_ok) {
+        Serial.println(F("[ERROR] No se puede calibrar porque el chip está desconectado."));
+        return;
+    }
+
     Serial.println(F("\n========================================================"));
     Serial.println(F("||      INICIANDO AUTO-CALIBRACION SENSORLESS MPET     ||"));
     Serial.println(F("========================================================"));
@@ -511,11 +533,11 @@ static void run_mpet_calibration(void) {
             } else if (current_state == 0x14) {
                 Serial.println(F(" [MEDICION DE KE] Acelerando en lazo abierto para estimar Back-EMF..."));
             } else if (current_state == 0x17) {
-                Serial.println(F("\n -> [COMPLETADO] ¡Auto-calibración MPET exitosa!"));
+                Serial.println(F("\\n -> [COMPLETADO] ¡Auto-calibración MPET exitosa!"));
                 success = true;
                 break;
             } else if (current_state == 0x18) {
-                Serial.println(F("\n -> [FALLO] El algoritmo de calibración reportó MPET_FAULT."));
+                Serial.println(F("\\n -> [FALLO] El algoritmo de calibración reportó MPET_FAULT."));
                 break;
             } else {
                 Serial.println(F(" [Procesando...]"));
@@ -534,7 +556,7 @@ static void run_mpet_calibration(void) {
         return;
     }
 
-    // 9. Extraer y reportar los parámetros calculados y aplicados en MTR_PARAMS (0xE6)
+    // 9. Extraer e imprimir los parámetros calculados y aplicados en MTR_PARAMS (0xE6)
     uint32_t params_reg = 0;
     if (brushless33_read_reg_32(&brushless, BRUSHLESS33_RREG_SYS_STATUS_MTR_PARAMS, &params_reg) == BRUSHLESS33_OK) {
         uint8_t r_idx = (uint8_t)((params_reg >> 24) & 0xFF);
@@ -553,8 +575,11 @@ static void run_mpet_calibration(void) {
 // ============================================================================
 // FUNCIONES AUXILIARES DE TELEMETRÍA Y CONTROL
 // ============================================================================
-
 static void print_telemetry(void) {
+    if (!chip_ok) {
+        Serial.println(F("[ERROR] Chip desconectado, telemetría no disponible."));
+        return;
+    }
     float i_bus = brushless33_read_bus_current(&brushless);
     float v_bus = brushless33_read_vm_voltage(&brushless);
     uint32_t speed = brushless33_read_speed_rpm(&brushless);
@@ -568,6 +593,7 @@ static void print_telemetry(void) {
 
 static void print_status(void) {
     Serial.println(F("\n=== ESTADO LOCAL DEL ARDUINO ==="));
+    Serial.print(F("  Conexión I2C Chip: ")); Serial.println(chip_ok ? F("ONLINE / OK") : F("OFFLINE / DESCONECTADO"));
     Serial.print(F("  Motor en Marcha:   ")); Serial.println(motor_running ? F("SI") : F("NO"));
     Serial.print(F("  Duty Cycle PWM:    ")); Serial.print((int)(cur_duty * 100.0f)); Serial.println(F(" %"));
     Serial.print(F("  Sentido de Giro:   ")); Serial.println(dir_cw ? F("CW (Horario)") : F("CCW (Antihorario)"));
@@ -577,6 +603,10 @@ static void print_status(void) {
 }
 
 static void print_system_info(void) {
+    if (!chip_ok) {
+        Serial.println(F("[ERROR] Chip desconectado."));
+        return;
+    }
     uint32_t algo_status = 0, mtr_params = 0, mpet_status = 0;
     
     brushless33_read_reg_32(&brushless, BRUSHLESS33_RREG_SYS_STATUS_ALGO, &algo_status);
@@ -604,6 +634,10 @@ static void print_system_info(void) {
 }
 
 static void print_faults(void) {
+    if (!chip_ok) {
+        Serial.println(F("[ERROR] Chip desconectado, no se pueden leer registros de falla."));
+        return;
+    }
     uint32_t gate = 0;
     uint32_t controller = 0;
     brushless33_read_fault(&brushless, &gate, &controller);
@@ -617,56 +651,11 @@ static void print_faults(void) {
     Serial.println(F("============================================================"));
 }
 
-static void decode_gate_faults(uint32_t gate) {
-    if (gate == 0) {
-        Serial.println(F("  [GATE DRIVER] Sin fallas activas."));
-        return;
-    }
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_DRIVER_FLT) Serial.println(F("   DRIVER_FLT: Falla general del driver de compuertas"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_BK_FLT) Serial.println(F("   BK_FLT: Falla del regulador buck"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP) Serial.println(F("   OCP: Sobrecorriente de fase"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_NPOR) Serial.println(F("   NPOR: Reset por bajo voltaje de alimentación"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OVP) Serial.println(F("   OVP: Sobrevoltaje de bus"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OT) Serial.println(F("   OT: Sobretemperatura (145°C)"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OTW) Serial.println(F("   OTW: Aviso de temperatura alta"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_TSD) Serial.println(F("   TSD: Apagado por temperatura"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_HC) Serial.println(F("   OCP_HC: Sobrecorriente high-side C"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_LC) Serial.println(F("   OCP_LC: Sobrecorriente low-side C"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_HB) Serial.println(F("   OCP_HB: Sobrecorriente high-side B"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_LB) Serial.println(F("   OCP_LB: Sobrecorriente low-side B"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_HA) Serial.println(F("   OCP_HA: Sobrecorriente high-side A"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_LA) Serial.println(F("   OCP_LA: Sobrecorriente low-side A"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OTP_ERR) Serial.println(F("   OTP_ERR: Error de lectura OTP"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_BUCK_OCP) Serial.println(F("   BUCK_OCP: Sobrecorriente del buck"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_BUCK_UV) Serial.println(F("   BUCK_UV: Bajo voltaje del buck"));
-    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_VCP_UV) Serial.println(F("   VCP_UV: Bajo voltaje de la bomba de carga"));
-}
-
-static void decode_controller_faults(uint32_t controller) {
-    if (controller == 0) {
-        Serial.println(F("  [CONTROLLER] Sin fallas activas."));
-        return;
-    }
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_CONTROLLER_FLT) Serial.println(F("   CONTROLLER_FLT: Falla general del controlador"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_IPD_FREQ_FLT) Serial.println(F("   IPD_FREQ_FLT: Frecuencia de IPD anómala"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_IPD_T1_FLT) Serial.println(F("   IPD_T1_FLT: Falla IPD fase 1"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_IPD_T2_FLT) Serial.println(F("   IPD_T2_FLT: Falla IPD fase 2"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_BUS_C_LIM_STAT) Serial.println(F("   BUS_C_LIM_STAT: Limitación de corriente de bus activa"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MPET_IPD_FLT) Serial.println(F("   MPET_IPD_FLT: Falla de IPD durante MPET"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MPET_BEMF_FLT) Serial.println(F("   MPET_BEMF_FLT: Falla de medición de BEMF en MPET"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_ABN_SPEED) Serial.println(F("   ABN_SPEED: Velocidad anómala"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_ABN_BEMF) Serial.println(F("   ABN_BEMF: BEMF anómala"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_NO_MTR) Serial.println(F("   NO_MTR: Motor no detectado"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MTR_LCK) Serial.println(F("   MTR_LCK: Motor bloqueado"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_LCK_ILIMIT) Serial.println(F("   LCK_ILIMIT: Bloqueo por límite de corriente"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_HW_LOCK_ILIMIT) Serial.println(F("   HW_LOCK_ILIMIT: Bloqueo por límite de corriente hardware"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MTR_UNDER_V) Serial.println(F("   MTR_UNDER_V: Bajo voltaje en el motor"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MTR_OVER_V) Serial.println(F("   MTR_OVER_V: Sobrevoltaje en el motor"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_SPEED_LOOP_SAT) Serial.println(F("   SPEED_LOOP_SAT: Saturación del lazo de velocidad"));
-    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_CURR_LOOP_SAT) Serial.println(F("   CURR_LOOP_SAT: Saturación del lazo de corriente"));
-}
-
 static void save_config_to_eeprom(void) {
+    if (!chip_ok) {
+        Serial.println(F("[ERROR] Chip desconectado."));
+        return;
+    }
     Serial.println(F("\n=== Grabar registros shadow a la memoria EEPROM ==="));
     // Escribir la clave de acceso de 32 bits en DEV_CTRL (0xEA)
     err_t err = brushless33_write_reg_32(&brushless, BRUSHLESS33_RREG_DEV_CTRL, 0x8A500000ul);
@@ -681,6 +670,10 @@ static void save_config_to_eeprom(void) {
 
 // Configuración de la velocidad máxima en Hz eléctricos basándose en las RPM mecánicas solicitadas
 static void configure_max_speed_rpm(uint32_t rpm_target) {
+    if (!chip_ok) {
+        Serial.println(F("[ERROR] Chip desconectado."));
+        return;
+    }
     Serial.print(F("\nSintonizando velocidad mecánica máxima a: ")); Serial.print(rpm_target); Serial.println(F(" RPM."));
     
     // Convertir RPM a Hz eléctricos: Hz = (RPM / 60) * POLE_PAIRS
@@ -704,6 +697,10 @@ static void configure_max_speed_rpm(uint32_t rpm_target) {
 
 // Métodos de inserción manual para FOC Avanzado
 static void write_manual_resistance(uint8_t res_code) {
+    if (!chip_ok) {
+        Serial.println(F("[ERROR] Chip desconectado."));
+        return;
+    }
     uint32_t cl2_val = 0;
     if (brushless33_read_reg_32(&brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, &cl2_val) == BRUSHLESS33_OK) {
         cl2_val &= ~(0xFFul << 8); // limpiar bits 15-8
@@ -715,6 +712,10 @@ static void write_manual_resistance(uint8_t res_code) {
 }
 
 static void write_manual_inductance(uint8_t ind_code) {
+    if (!chip_ok) {
+        Serial.println(F("[ERROR] Chip desconectado."));
+        return;
+    }
     uint32_t cl2_val = 0;
     if (brushless33_read_reg_32(&brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, &cl2_val) == BRUSHLESS33_OK) {
         cl2_val &= ~0xFFul; // limpiar bits 7-0
@@ -726,6 +727,10 @@ static void write_manual_inductance(uint8_t ind_code) {
 }
 
 static void write_manual_bemf(uint8_t bemf_code) {
+    if (!chip_ok) {
+        Serial.println(F("[ERROR] Chip desconectado."));
+        return;
+    }
     uint32_t cl3_val = 0;
     if (brushless33_read_reg_32(&brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP3, &cl3_val) == BRUSHLESS33_OK) {
         cl3_val &= ~(0xFFul << 23); // limpiar bits 30-23
@@ -736,9 +741,58 @@ static void write_manual_bemf(uint8_t bemf_code) {
     }
 }
 
+static void decode_gate_faults(uint32_t gate) {
+    if (gate == 0) {
+        Serial.println(F("  [GATE DRIVER] Sin fallas activas."));
+        return;
+    }
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_DRIVER_FLT) Serial.println(F("   DRIVER_FLT: Falla general del driver de compuertas"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_BK_FLT)     Serial.println(F("   BK_FLT: Falla del regulador buck"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP)        Serial.println(F("   OCP: Sobrecorriente de fase"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_NPOR)       Serial.println(F("   NPOR: Reset por bajo voltaje de alimentación"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OVP)        Serial.println(F("   OVP: Sobrevoltaje de bus"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OT)         Serial.println(F("   OT: Sobretemperatura (145°C)"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OTW)        Serial.println(F("   OTW: Aviso de temperatura alta"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_TSD)        Serial.println(F("   TSD: Apagado por temperatura"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_HC)     Serial.println(F("   OCP_HC: Sobrecorriente high-side C"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_LC)     Serial.println(F("   OCP_LC: Sobrecorriente low-side C"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_HB)     Serial.println(F("   OCP_HB: Sobrecorriente high-side B"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_LB)     Serial.println(F("   OCP_LB: Sobrecorriente low-side B"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_HA)     Serial.println(F("   OCP_HA: Sobrecorriente high-side A"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OCP_LA)     Serial.println(F("   OCP_LA: Sobrecorriente low-side A"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_OTP_ERR)    Serial.println(F("   OTP_ERR: Error de lectura OTP"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_BUCK_OCP)   Serial.println(F("   BUCK_OCP: Sobrecorriente del buck"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_BUCK_UV)    Serial.println(F("   BUCK_UV: Bajo voltaje del buck"));
+    if (gate & BRUSHLESS33_FAULT_STATUS_GATE_DRIVER_VCP_UV)     Serial.println(F("   VCP_UV: Bajo voltaje de la bomba de carga"));
+}
+
+static void decode_controller_faults(uint32_t controller) {
+    if (controller == 0) {
+        Serial.println(F("  [CONTROLLER] Sin fallas activas."));
+        return;
+    }
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_CONTROLLER_FLT) Serial.println(F("   CONTROLLER_FLT: Falla general del controlador"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_IPD_FREQ_FLT)   Serial.println(F("   IPD_FREQ_FLT: Frecuencia de IPD anómala"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_IPD_T1_FLT)     Serial.println(F("   IPD_T1_FLT: Falla IPD fase 1"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_IPD_T2_FLT)     Serial.println(F("   IPD_T2_FLT: Falla IPD fase 2"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_BUS_C_LIM_STAT) Serial.println(F("   BUS_C_LIM_STAT: Limitación de corriente de bus activa"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MPET_IPD_FLT)   Serial.println(F("   MPET_IPD_FLT: Falla de IPD durante MPET"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MPET_BEMF_FLT)  Serial.println(F("   MPET_BEMF_FLT: Falla de medición de BEMF en MPET"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_ABN_SPEED)      Serial.println(F("   ABN_SPEED: Velocidad anómala"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_ABN_BEMF)       Serial.println(F("   ABN_BEMF: BEMF anómala"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_NO_MTR)         Serial.println(F("   NO_MTR: Motor no detectado"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MTR_LCK)        Serial.println(F("   MTR_LCK: Motor bloqueado"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_LCK_ILIMIT)     Serial.println(F("   LCK_ILIMIT: Bloqueo por límite de corriente"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_HW_LOCK_ILIMIT) Serial.println(F("   HW_LOCK_ILIMIT: Bloqueo por límite de corriente hardware"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MTR_UNDER_V)    Serial.println(F("   MTR_UNDER_V: Bajo voltaje en el motor"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_MTR_OVER_V)     Serial.println(F("   MTR_OVER_V: Sobrevoltaje en el motor"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_SPEED_LOOP_SAT) Serial.println(F("   SPEED_LOOP_SAT: Saturación del lazo de velocidad"));
+    if (controller & BRUSHLESS33_FAULT_STATUS_CONTROLLER_CURR_LOOP_SAT)  Serial.println(F("   CURR_LOOP_SAT: Saturación del lazo de corriente"));
+}
+
 static void print_help(void) {
     Serial.println(F("\n========================================================"));
-    Serial.println(F("||         MENU BRUSHLESS 33        ||"));
+    Serial.println(F("||         MENU UART DEFINITIVO - BRUSHLESS 33        ||"));
     Serial.println(F("========================================================"));
     Serial.println(F(" [ OPERACION Y CONTROL DE MOTOR ]"));
     Serial.println(F("  1      Arrancar motor con rampa inicial suave a 8 s"));
