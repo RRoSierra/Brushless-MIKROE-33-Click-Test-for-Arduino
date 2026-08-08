@@ -156,11 +156,15 @@ static void print_menu( void )
     Serial.println( F( " p l+ / p l-  Ajustar MOTOR_IND  un paso y reaplicar" ) );
     Serial.println( F( " p k+ / p k-  Ajustar MOTOR_BEMF_CONST un paso y reaplicar" ) );
     Serial.println( F( " p apply      Reescribir los 3 codigos pendientes en CLOSED_LOOP2/3" ) );
+    Serial.println( F( "--- Configuracion de Limites de Velocidad y Corriente ---" ) );
+    Serial.println( F( " p m <hz>     Ajustar Velocidad Maxima (MAX_SPEED) en Hz electricos (ej: p m 1300)" ) );
+    Serial.println( F( " p i <amp>    Ajustar Limite de Corriente (ILIMIT) en Amperios (ej: p i 3.5)" ) );
+    Serial.println( F( " p c          Maximizar umbrales de falla de corriente (LOCK_ILIMIT a 8A y mayor deglitch)" ) );
     Serial.println( F( "--- Control de velocidad por I2C (alternativa al PWM en D9) ---" ) );
     Serial.println( F( " z            Mostrar el SPEED_MODE actual (PIN_CONFIG)" ) );
     Serial.println( F( " z on         Cambiar SPEED_MODE a I2C (10b); D9 deja de controlar velocidad" ) );
     Serial.println( F( " z off        Volver a SPEED_MODE = PWM (01b), D9 vuelve a controlar" ) );
-    Serial.println( F( " z <0-100>    En modo I2C, fija velocidad vía ALGO_CTRL1.DIGITAL_SPEED_CTRL" ) );
+    Serial.println( F( " z <0-100>    En modo I2C, fija velocidad via ALGO_CTRL1.DIGITAL_SPEED_CTRL" ) );
     Serial.println( F( "==================================================" ) );
 }
 
@@ -402,14 +406,25 @@ static void do_telemetry( void )
 {
     if ( !require_init( ) ) return;
 
-    uint32_t rpm_raw   = brushless33_read_speed_rpm( &motor_ctx );
+    uint32_t speed_raw  = brushless33_read_speed_rpm( &motor_ctx );
     float    vm         = brushless33_read_vm_voltage( &motor_ctx );
-    float    ibus        = brushless33_read_bus_current( &motor_ctx );
+    float    ibus       = brushless33_read_bus_current( &motor_ctx );
+    
+    // --- Calculo real de RPM ---
+    // 1. Leer MAX_SPEED configurado (CLOSED_LOOP4) para saber la escala
+    uint32_t cl4 = 0;
+    brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP4, &cl4 );
+    float max_speed_hz = (float)( cl4 & BRUSHLESS33_CLOSED_LOOP4_MAX_SPEED_MASK ) / 6.0f;
+    
+    // 2. Convertir speed_raw (formato IQ27) a Hz y luego a RPM mecanicas
+    float speed_hz = ( ( float )( int32_t )speed_raw / 134217728.0f ) * max_speed_hz;
+    float rpm = ( speed_hz * 60.0f ) / MOTOR_POLE_PAIRS;
+
     uint32_t algo_state  = 0;
     brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_RREG_ALG_VAR_ALGORITHM_STATE, &algo_state );
 
     Serial.print  ( F( "RPM(motor)= " ) );
-    Serial.print  ( ( int32_t )rpm_raw );
+    Serial.print  ( rpm, 0 );
     Serial.print  ( F( "   VM= " ) );
     Serial.print  ( vm, 2 );
     Serial.print  ( F( " V   Ibus= " ) );
@@ -542,6 +557,133 @@ static void do_apply_motor_params( void )
     print_hex32( F( "CLOSED_LOOP3 = " ), cur3 );
 }
 
+// Configura la velocidad máxima en el registro CLOSED_LOOP4
+static void do_set_max_speed( uint32_t hz_electrical )
+{
+    if ( !require_init( ) ) return;
+
+    // Fórmula del datasheet: MAX_SPEED_REG_VAL = Hz * 6
+    uint32_t max_speed_val = hz_electrical * 6;
+
+    if ( max_speed_val > 0x3FFF ) // Límite de 14 bits según datasheet
+    {
+         Serial.println( F("Error: Valor de MAX_SPEED excede el máximo permitido (16383).") );
+         return;
+    }
+
+    uint32_t cur = 0;
+    if ( brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP4, &cur ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C leyendo CLOSED_LOOP4." ) );
+        return;
+    }
+
+    cur &= ~BRUSHLESS33_CLOSED_LOOP4_MAX_SPEED_MASK;
+    cur |= ( max_speed_val & BRUSHLESS33_CLOSED_LOOP4_MAX_SPEED_MASK );
+
+    if ( brushless33_write_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP4, cur ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C escribiendo CLOSED_LOOP4." ) );
+        return;
+    }
+
+    Serial.print( F( "OK: Velocidad Máxima (MAX_SPEED) configurada a " ) );
+    Serial.print( hz_electrical );
+    Serial.println( F( " Hz eléctricos." ) );
+}
+
+// Configura el límite de corriente en el registro FAULT_CONFIG1
+static void do_set_ilimit( float amps )
+{
+    if ( !require_init( ) ) return;
+
+    uint8_t code = 0;
+    
+    // Tabla de correspondencia para ILIMIT según datasheet
+    if ( amps <= 0.125f ) code = 0x0;
+    else if ( amps <= 0.25f ) code = 0x1;
+    else if ( amps <= 0.5f ) code = 0x2;
+    else if ( amps <= 1.0f ) code = 0x3;
+    else if ( amps <= 1.5f ) code = 0x4;
+    else if ( amps <= 2.0f ) code = 0x5;
+    else if ( amps <= 2.5f ) code = 0x6;
+    else if ( amps <= 3.0f ) code = 0x7;
+    else if ( amps <= 3.5f ) code = 0x8;
+    else if ( amps <= 4.0f ) code = 0x9;
+    else if ( amps <= 4.5f ) code = 0xA;
+    else if ( amps <= 5.0f ) code = 0xB;
+    else if ( amps <= 5.5f ) code = 0xC;
+    else if ( amps <= 6.0f ) code = 0xD;
+    else if ( amps <= 7.0f ) code = 0xE;
+    else code = 0xF; // Max 8.0A
+
+    uint32_t cur = 0;
+    if ( brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_FAULT_CFG_FAULT_CONFIG1, &cur ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C leyendo FAULT_CONFIG1." ) );
+        return;
+    }
+
+    cur &= ~BRUSHLESS33_FAULT_CONFIG1_ILIMIT_MASK;
+    cur |= ( ( uint32_t )code << 27 ) & BRUSHLESS33_FAULT_CONFIG1_ILIMIT_MASK;
+
+    if ( brushless33_write_reg_32( &motor_ctx, BRUSHLESS33_EREG_FAULT_CFG_FAULT_CONFIG1, cur ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C escribiendo FAULT_CONFIG1." ) );
+        return;
+    }
+
+    Serial.print( F( "OK: Límite de Corriente (ILIMIT) configurado al nivel " ) );
+    Serial.print( code, HEX );
+    Serial.println( F( " (Referencia Datasheet)." ) );
+}
+
+// Maximiza los umbrales de LOCK_ILIMIT y HW_LOCK_ILIMIT para evitar falsos positivos
+// por picos de corriente durante aceleraciones fuertes.
+static void do_maximize_lock_ilimits( void )
+{
+    if ( !require_init( ) ) return;
+
+    uint32_t cur = 0;
+    if ( brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_FAULT_CFG_FAULT_CONFIG1, &cur ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C leyendo FAULT_CONFIG1." ) );
+        return;
+    }
+
+    // Bits 26:23 = HW_LOCK_ILIMIT (Fh = 8.0A)
+    // Bits 22:19 = LOCK_ILIMIT (Fh = 8.0A)
+    // Bits 14:11 = LOCK_ILIMIT_DEG (Eh = 500us deglitch en lugar de 50us)
+    
+    cur &= ~( 0x07800000ul | 0x00780000ul | 0x00007800ul ); 
+    cur |= ( 0xFul << 23 ) | ( 0xFul << 19 ) | ( 0xEul << 11 );
+
+    if ( brushless33_write_reg_32( &motor_ctx, BRUSHLESS33_EREG_FAULT_CFG_FAULT_CONFIG1, cur ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C escribiendo FAULT_CONFIG1." ) );
+        return;
+    }
+
+    uint32_t cur2 = 0;
+    if ( brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_FAULT_CFG_FAULT_CONFIG2, &cur2 ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C leyendo FAULT_CONFIG2." ) );
+        return;
+    }
+
+    // Bits 14:11 = HW_LOCK_ILIMIT_DEG (Fh = 15us deglitch)
+    cur2 &= ~( 0x00007800ul );
+    cur2 |= ( 0xFul << 11 );
+
+    if ( brushless33_write_reg_32( &motor_ctx, BRUSHLESS33_EREG_FAULT_CFG_FAULT_CONFIG2, cur2 ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C escribiendo FAULT_CONFIG2." ) );
+        return;
+    }
+
+    Serial.println( F( "OK: Umbrales LOCK_ILIMIT y HW_LOCK_ILIMIT maximizados a 8.0A con mayor tolerancia a picos." ) );
+}
+
 // Muestra los codigos pendientes (los que se aplicarian con 'p apply' o que
 // ya se escribieron con 'p r/l/k') y, si el driver esta inicializado, lo que
 // realmente hay guardado en CLOSED_LOOP2/3 del chip para comparar.
@@ -561,22 +703,29 @@ static void do_show_motor_params( void )
         return;
     }
 
-    uint32_t cl2 = 0, cl3 = 0;
+    uint32_t cl2 = 0, cl3 = 0, cl4 = 0, fault1 = 0;
     if ( brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, &cl2 ) == BRUSHLESS33_OK &&
-         brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP3, &cl3 ) == BRUSHLESS33_OK )
+         brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP3, &cl3 ) == BRUSHLESS33_OK &&
+         brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP4, &cl4 ) == BRUSHLESS33_OK &&
+         brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_FAULT_CFG_FAULT_CONFIG1, &fault1 ) == BRUSHLESS33_OK)
     {
         uint8_t res_active  = ( uint8_t )( ( cl2 & BRUSHLESS33_CLOSED_LOOP2_MOTOR_RES_MASK ) >> 8 );
         uint8_t ind_active  = ( uint8_t )(   cl2 & BRUSHLESS33_CLOSED_LOOP2_MOTOR_IND_MASK );
         uint8_t bemf_active = ( uint8_t )( ( cl3 & BRUSHLESS33_CLOSED_LOOP3_MOTOR_BEMF_CONST_MASK ) >> 23 );
+        uint16_t max_speed_val = ( uint16_t )( cl4 & BRUSHLESS33_CLOSED_LOOP4_MAX_SPEED_MASK );
+        uint8_t ilimit_val = ( uint8_t )( ( fault1 & BRUSHLESS33_FAULT_CONFIG1_ILIMIT_MASK ) >> 27 );
 
         Serial.println( F( "--- Valores ACTIVOS actualmente en el chip ---" ) );
         Serial.print  ( F( " MOTOR_RES  activo = 0x" ) ); Serial.println( res_active, HEX );
         Serial.print  ( F( " MOTOR_IND  activo = 0x" ) ); Serial.println( ind_active, HEX );
         Serial.print  ( F( " MOTOR_BEMF_CONST activo = 0x" ) ); Serial.println( bemf_active, HEX );
+        Serial.print  ( F( " MAX_SPEED activo = " ) ); Serial.print( max_speed_val / 6 ); Serial.println( F( " Hz eléctricos" ) );
+        Serial.print  ( F( " ILIMIT activo = Código 0x" ) ); Serial.println( ilimit_val, HEX );
+
     }
     else
     {
-        Serial.println( F( "Error I2C leyendo CLOSED_LOOP2/3." ) );
+        Serial.println( F( "Error I2C leyendo CLOSED_LOOP2/3/4 o FAULT_CONFIG1." ) );
     }
 }
 
@@ -653,7 +802,39 @@ static void handle_motor_param_cmd( char *rest )
         return;
     }
 
-    Serial.println( F( "Subcomando desconocido. Use: p | p r|l|k <hex> | p r|l|k +|- | p apply" ) );
+    if ( sub[ 0 ] == 'm' || sub[ 0 ] == 'M' )              // MAX_SPEED
+    {
+        char *val = strtok( NULL, " " );
+        if ( !val )
+        {
+             Serial.println( F( "Uso: p m <hz_electricos> (ej: p m 1300)" ) );
+             return;
+        }
+        uint32_t hz = strtoul(val, NULL, 10);
+        do_set_max_speed(hz);
+        return;
+    }
+
+    if ( sub[ 0 ] == 'i' || sub[ 0 ] == 'I' )              // ILIMIT
+    {
+        char *val = strtok( NULL, " " );
+        if ( !val )
+        {
+             Serial.println( F( "Uso: p i <amperios> (ej: p i 3.5)" ) );
+             return;
+        }
+        float amps = atof(val);
+        do_set_ilimit(amps);
+        return;
+    }
+
+    if ( sub[ 0 ] == 'c' || sub[ 0 ] == 'C' )              // Configurar fallas Lock a maximo
+    {
+        do_maximize_lock_ilimits();
+        return;
+    }
+
+    Serial.println( F( "Subcomando desconocido. Use: p | p r|l|k <hex> | p m <hz> | p i <amps> | p c | p apply" ) );
 }
 
 // =========================================================================
@@ -732,7 +913,9 @@ static void do_i2c_speed_set( float percent )
     if ( percent > 100.0f ) percent = 100.0f;
 
     uint32_t speed_code = ( uint32_t )( ( percent / 100.0f ) * 32767.0f );
-    uint32_t reg_val = speed_code << 16;
+    
+    // El bit 31 (OVERRIDE) debe estar en 1 para que el driver tome la velocidad desde I2C
+    uint32_t reg_val = (1UL << 31) | (speed_code << 16);
 
     err_t err = brushless33_write_reg_32( &motor_ctx, BRUSHLESS33_RREG_ALG_CTRL_ALGO_CTRL1, reg_val );
     if ( err == BRUSHLESS33_OK )

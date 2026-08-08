@@ -627,7 +627,8 @@ float brushless33_read_bus_current ( brushless33_t *ctx )
 {
     uint32_t raw = 0;
     brushless33_read_reg_32 ( ctx, BRUSHLESS33_RREG_ALG_VAR_BUS_CURRENT, &raw );
-    return ( float )( int32_t )raw / 4096.0f;
+    // El registro BUS_CURRENT (0x410) esta en formato IQ27: I = raw * 1.25 / 2^27
+    return ( ( float )( int32_t )raw * 1.25f ) / 134217728.0f;
 }
 
 // ------------------------------------------------------------------------- END
