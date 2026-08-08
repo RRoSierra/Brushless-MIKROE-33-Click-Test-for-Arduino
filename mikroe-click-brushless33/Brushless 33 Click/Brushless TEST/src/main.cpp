@@ -23,6 +23,8 @@
 #define RAMP_MS     8000UL  // rampa de arranque 0 -> 100 % en 8 s
 #define RAMP_DOWN_MS 3000UL // rampa de parada 100 -> 0 % en 3 s
 
+#define POLE_PAIRS  7    // pares de polos del A2212 930KV (14 polos fisicos / 2)
+
 #define REG_MTR_PARAMS 0x000E6ul // MTR_PARAMS: MOTOR_R/BEMF/L tras MPET (0 si no completo)
 
 static brushless33_t brushless;
@@ -37,6 +39,8 @@ static unsigned long ramp_duration_ms = 0;
 static unsigned long wake_start_ms = 0;
 static bool dir_cw = true;
 static bool brake_on = false;
+static bool tele_stream = false;      // streaming continuo de telemetria (Serial Plotter)
+static unsigned long last_tele_ms = 0;
 
 static void begin_ramp ( float from, float to, unsigned long dur_ms )
 {
@@ -252,10 +256,97 @@ static void print_status ( void )
     Serial.println( ramp_active ? F( "en curso" ) : F( "inactiva" ) );
 }
 
+static void save_config_to_eeprom ( void )
+{
+    Serial.println( F( "Guardando configuracion en EEPROM..." ) );
+    // Escribir la clave de acceso EEPROM_WRITE (0x80000000) + key 0xA5 (0x0A500000)
+    if ( brushless33_write_reg_32 ( &brushless, BRUSHLESS33_RREG_DEV_CTRL, 0x8A500000ul ) == BRUSHLESS33_OK )
+    {
+        delay ( 100 );
+        Serial.println( F( "Configuracion grabada en EEPROM (permanente)" ) );
+    }
+    else
+    {
+        Serial.println( F( "ERROR: fallo I2C al grabar en EEPROM" ) );
+    }
+}
+
+static void configure_max_speed_rpm ( uint32_t rpm_target )
+{
+    // RPM mecanicas -> Hz electricos: Hz = (RPM / 60) * POLE_PAIRS.
+    // LSB de MAX_SPEED = 1/6 Hz, registro de 14 bits (CLOSED_LOOP4).
+    float speed_hz = ( ( float ) rpm_target / 60.0f ) * ( float ) POLE_PAIRS;
+    uint32_t reg_val = ( uint32_t )( speed_hz * 6.0f );
+    if ( reg_val > 0x3FFF )
+    {
+        reg_val = 0x3FFF;
+    }
+
+    Serial.print  ( F( "MAX_SPEED: " ) );
+    Serial.print  ( rpm_target );
+    Serial.print  ( F( " RPM (" ) );
+    Serial.print  ( speed_hz, 2 );
+    Serial.print  ( F( " Hz elec, reg 0x" ) );
+    Serial.print  ( reg_val, HEX );
+    Serial.println( F( " )" ) );
+
+    uint32_t cl4_val = 0;
+    if ( brushless33_read_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP4, &cl4_val ) == BRUSHLESS33_OK )
+    {
+        cl4_val = ( cl4_val & ~0x3FFFul ) | reg_val;
+        if ( brushless33_write_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP4, cl4_val ) == BRUSHLESS33_OK )
+        {
+            Serial.println( F( "  CLOSED_LOOP4 (MAX_SPEED) actualizado en shadow" ) );
+        }
+    }
+}
+
+static void write_manual_resistance ( uint8_t res_code )
+{
+    uint32_t cl2_val = 0;
+    if ( brushless33_read_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, &cl2_val ) == BRUSHLESS33_OK )
+    {
+        cl2_val = ( cl2_val & ~BRUSHLESS33_CLOSED_LOOP2_MOTOR_RES_MASK ) | ( ( uint32_t ) res_code << 8 );
+        if ( brushless33_write_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, cl2_val ) == BRUSHLESS33_OK )
+        {
+            Serial.print  ( F( "MOTOR_RES inyectado en shadow: 0x" ) );
+            Serial.println( res_code, HEX );
+        }
+    }
+}
+
+static void write_manual_inductance ( uint8_t ind_code )
+{
+    uint32_t cl2_val = 0;
+    if ( brushless33_read_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, &cl2_val ) == BRUSHLESS33_OK )
+    {
+        cl2_val = ( cl2_val & ~BRUSHLESS33_CLOSED_LOOP2_MOTOR_IND_MASK ) | ( uint32_t ) ind_code;
+        if ( brushless33_write_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, cl2_val ) == BRUSHLESS33_OK )
+        {
+            Serial.print  ( F( "MOTOR_IND inyectado en shadow: 0x" ) );
+            Serial.println( ind_code, HEX );
+        }
+    }
+}
+
+static void write_manual_bemf ( uint8_t bemf_code )
+{
+    uint32_t cl3_val = 0;
+    if ( brushless33_read_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP3, &cl3_val ) == BRUSHLESS33_OK )
+    {
+        cl3_val = ( cl3_val & ~BRUSHLESS33_CLOSED_LOOP3_MOTOR_BEMF_CONST_MASK ) | ( ( uint32_t ) bemf_code << 23 );
+        if ( brushless33_write_reg_32 ( &brushless, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP3, cl3_val ) == BRUSHLESS33_OK )
+        {
+            Serial.print  ( F( "MOTOR_BEMF_CONST inyectado en shadow: 0x" ) );
+            Serial.println( bemf_code, HEX );
+        }
+    }
+}
+
 static void print_help ( void )
 {
     Serial.println( F( "--- Menu Brushless 33 (MCF8316A) ---" ) );
-    Serial.println( F( "  h      ayuda (esto)" ) );
+    Serial.println( F( "[ Control de motor ]" ) );
     Serial.println( F( "  1      arrancar motor (rampa 0->100 % en 8 s)" ) );
     Serial.println( F( "  0      detener motor (rampa de 3 s)" ) );
     Serial.println( F( "  d<n>   duty directo 0-100 % (ej. d25)" ) );
@@ -263,13 +354,23 @@ static void print_help ( void )
     Serial.println( F( "  w      direccion CW" ) );
     Serial.println( F( "  c      direccion CCW" ) );
     Serial.println( F( "  b      alternar freno (brake)" ) );
+    Serial.println( F( "[ Telemetria y diagnostico ]" ) );
+    Serial.println( F( "  t      telemetria (RPM, Vm, Ibus)" ) );
+    Serial.println( F( "  p      alternar streaming continuo (Serial Plotter)" ) );
+    Serial.println( F( "  i      info completa del chip (DUTY_CMD, VOLT_MAG, MPET, config)" ) );
+    Serial.println( F( "  s      estado general" ) );
     Serial.println( F( "  f      leer y decodificar fallas" ) );
     Serial.println( F( "  x      limpiar fallas" ) );
+    Serial.println( F( "[ Ajuste FOC y memoria ]" ) );
     Serial.println( F( "  m      auto-configuracion MPET (calibrar motor, 5-10 s)" ) );
-    Serial.println( F( "  t      telemetria (RPM, Vm, Ibus)" ) );
-    Serial.println( F( "  i      info completa del chip (DUTY_CMD, VOLT_MAG, MPET, config)" ) );
+    Serial.println( F( "  v<n>   velocidad maxima MAX_SPEED en RPM (ej. v3500)" ) );
+    Serial.println( F( "  e      grabar configuracion en EEPROM (permanente)" ) );
+    Serial.println( F( "  R<hex> inyectar Resistencia MOTOR_RES (ej. R0xA0)" ) );
+    Serial.println( F( "  L<hex> inyectar Inductancia MOTOR_IND (ej. L0x08)" ) );
+    Serial.println( F( "  K<hex> inyectar BEMF MOTOR_BEMF_CONST (ej. K0x25)" ) );
+    Serial.println( F( "[ Acceso de bajo nivel ]" ) );
     Serial.println( F( "  g<hex> leer registro 32-bit (ej. gE4, gA4, g80)" ) );
-    Serial.println( F( "  s      estado general" ) );
+    Serial.println( F( "  h      ayuda (esto)" ) );
 }
 
 static void handle_command ( char *cmd )
@@ -364,8 +465,24 @@ static void handle_command ( char *cmd )
             cur_duty = 0.0f;   // la rutina apaga el PWM al terminar
             break;
 
+        case 'e':
+            save_config_to_eeprom( );
+            break;
+
         case 't':
             print_telemetry( );
+            break;
+
+        case 'p':
+            tele_stream = !tele_stream;
+            if ( tele_stream )
+            {
+                Serial.println( F( "Streaming de telemetria: activo (RPM,Vm,ImA)" ) );
+            }
+            else
+            {
+                Serial.println( F( "Streaming de telemetria: detenido" ) );
+            }
             break;
 
         case 'i':
@@ -390,14 +507,41 @@ static void handle_command ( char *cmd )
             break;
         }
 
+        case 'v':
+            if ( val > 0 )
+            {
+                configure_max_speed_rpm ( ( uint32_t ) val );
+            }
+            else
+            {
+                Serial.println( F( "v<n>: ingresa RPM validas (ej. v3500)" ) );
+            }
+            break;
+
         case 's':
             print_status( );
             break;
 
         default:
-            Serial.print( F( "Comando desconocido: " ) );
-            Serial.println( cmd );
-            print_help( );
+            // Accesos rapidos de inyeccion manual FOC (primera letra en mayuscula)
+            if ( cmd[ 0 ] == 'R' )
+            {
+                write_manual_resistance ( ( uint8_t ) strtoul ( cmd + 1, NULL, 16 ) );
+            }
+            else if ( cmd[ 0 ] == 'L' )
+            {
+                write_manual_inductance ( ( uint8_t ) strtoul ( cmd + 1, NULL, 16 ) );
+            }
+            else if ( cmd[ 0 ] == 'K' )
+            {
+                write_manual_bemf ( ( uint8_t ) strtoul ( cmd + 1, NULL, 16 ) );
+            }
+            else
+            {
+                Serial.print( F( "Comando desconocido: " ) );
+                Serial.println( cmd );
+                print_help( );
+            }
             break;
     }
 }
@@ -477,4 +621,14 @@ void loop ( void )
     }
 
     update_ramp( );
+
+    if ( tele_stream && ( millis( ) - last_tele_ms ) >= 100UL )
+    {
+        last_tele_ms = millis( );
+        Serial.print  ( brushless33_read_speed_rpm ( &brushless ) );
+        Serial.print  ( F( "," ) );
+        Serial.print  ( brushless33_read_vm_voltage ( &brushless ), 2 );
+        Serial.print  ( F( "," ) );
+        Serial.println( brushless33_read_bus_current ( &brushless ) * 1000.0f, 1 );
+    }
 }
