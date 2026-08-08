@@ -63,6 +63,23 @@
 #define MOTOR_POLE_PAIRS  7
 
 // ------------------------------------------------------------------------
+// Parametros de motor medidos MANUALMENTE con tester/osciloscopio
+// (alternativa u complemento a la auto-configuracion MPET).
+//
+//   R_PH (fase-fase)   = 0.42333 Ohm  ->  R fase-neutro = 0.2116 Ohm -> codigo 0x4D
+//   L_PH (fase-fase)   = 0.027 mH     ->  L fase-neutro = 0.0135 mH  -> codigo 0x08 (0x09 alterno)
+//   Kt_PH_N (BEMF)     = E=352mV, tE=27.3ms -> 5.54 mV/Hz            -> codigo 0x21
+//
+// Estos codigos van en:
+//   CLOSED_LOOP2 (0x8A): MOTOR_RES bits[15:8], MOTOR_IND bits[7:0]
+//   CLOSED_LOOP3 (0x8C): MOTOR_BEMF_CONST bits[30:23]
+// Se pueden ajustar en caliente desde el menu serial con el comando 'p'.
+// ------------------------------------------------------------------------
+static uint8_t g_motor_res_code  = 0x4D;  // MOTOR_RES  (0.2116 Ohm medido)
+static uint8_t g_motor_ind_code  = 0x08;  // MOTOR_IND  (0.0135 mH medido; alterno 0x09)
+static uint8_t g_motor_bemf_code = 0x21;  // MOTOR_BEMF_CONST (5.54 mV/Hz medido)
+
+// ------------------------------------------------------------------------
 // Objetos del driver
 // ------------------------------------------------------------------------
 static brushless33_t     motor_ctx;
@@ -130,6 +147,20 @@ static void print_menu( void )
     Serial.println( F( " g AAAA            Leer registro 32b (hex, sin 0x)" ) );
     Serial.println( F( " e            Dump de registros EEPROM principales" ) );
     Serial.println( F( " ?            Estado general resumido" ) );
+    Serial.println( F( "--- Parametros de motor medidos manualmente (R/L/Ke) ---" ) );
+    Serial.println( F( " p            Mostrar codigos pendientes vs. los activos en el chip" ) );
+    Serial.println( F( " p r <hex>    Fijar MOTOR_RES  y aplicar   (ej: p r 4D)" ) );
+    Serial.println( F( " p l <hex>    Fijar MOTOR_IND  y aplicar   (ej: p l 08)" ) );
+    Serial.println( F( " p k <hex>    Fijar MOTOR_BEMF_CONST y aplicar (ej: p k 21)" ) );
+    Serial.println( F( " p r+ / p r-  Ajustar MOTOR_RES  un paso y reaplicar" ) );
+    Serial.println( F( " p l+ / p l-  Ajustar MOTOR_IND  un paso y reaplicar" ) );
+    Serial.println( F( " p k+ / p k-  Ajustar MOTOR_BEMF_CONST un paso y reaplicar" ) );
+    Serial.println( F( " p apply      Reescribir los 3 codigos pendientes en CLOSED_LOOP2/3" ) );
+    Serial.println( F( "--- Control de velocidad por I2C (alternativa al PWM en D9) ---" ) );
+    Serial.println( F( " z            Mostrar el SPEED_MODE actual (PIN_CONFIG)" ) );
+    Serial.println( F( " z on         Cambiar SPEED_MODE a I2C (10b); D9 deja de controlar velocidad" ) );
+    Serial.println( F( " z off        Volver a SPEED_MODE = PWM (01b), D9 vuelve a controlar" ) );
+    Serial.println( F( " z <0-100>    En modo I2C, fija velocidad vía ALGO_CTRL1.DIGITAL_SPEED_CTRL" ) );
     Serial.println( F( "==================================================" ) );
 }
 
@@ -439,6 +470,320 @@ static void do_dump_eeprom( void )
     Serial.print( F( "MOTOR_BEMF_CONST (codigo)= 0x" ) ); Serial.println( motor_bemf, HEX );
 }
 
+// Forward declarations (definidas mas abajo, en la seccion de parser)
+static bool parse_hex_u32( const char *s, uint32_t *out );
+
+// =========================================================================
+// Parametros de motor medidos manualmente (R / L / Ke) -> CLOSED_LOOP2/3
+// =========================================================================
+
+// Convierte un codigo MOTOR_RES/MOTOR_IND/MOTOR_BEMF_CONST a su valor fisico
+// aproximado, siguiendo la misma escala usada en la tabla de calculo:
+//   R  [Ohm]   ~ codigo * (0.210 / 0x4D)   (referencia: 0x4D = 0.210 Ohm)
+//   L  [mH]    ~ codigo * (0.013 / 0x08)   (referencia: 0x08 = 0.013 mH)
+//   Ke [mV/Hz] ~ codigo * (5.6   / 0x21)   (referencia: 0x21 = 5.6 mV/Hz)
+// Son solo para mostrar en pantalla una referencia rapida; el chip usa el
+// codigo crudo internamente.
+static float code_to_res_ohm( uint8_t code )  { return ( float )code * ( 0.210f / 0x4D ); }
+static float code_to_ind_mh( uint8_t code )   { return ( float )code * ( 0.013f / 0x08 ); }
+static float code_to_bemf_mvhz( uint8_t code ){ return ( float )code * ( 5.6f   / 0x21 ); }
+
+// Lectura-modificacion-escritura generica de un campo dentro de un registro
+// de 32 bits, preservando el resto de los bits.
+static bool rmw_field32( uint32_t addr, uint32_t mask, uint8_t shift, uint8_t value, uint32_t *result )
+{
+    uint32_t cur = 0;
+    if ( brushless33_read_reg_32( &motor_ctx, addr, &cur ) != BRUSHLESS33_OK )
+    {
+        return false;
+    }
+    cur &= ~mask;
+    cur |= ( ( uint32_t )value << shift ) & mask;
+    if ( brushless33_write_reg_32( &motor_ctx, addr, cur ) != BRUSHLESS33_OK )
+    {
+        return false;
+    }
+    if ( result ) *result = cur;
+    return true;
+}
+
+// Aplica MOTOR_RES + MOTOR_IND (CLOSED_LOOP2) y MOTOR_BEMF_CONST (CLOSED_LOOP3)
+// con los codigos pendientes (g_motor_res_code / g_motor_ind_code / g_motor_bemf_code).
+static void do_apply_motor_params( void )
+{
+    if ( !require_init( ) ) return;
+
+    uint32_t cur2 = 0;
+    if ( brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, &cur2 ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C leyendo CLOSED_LOOP2." ) );
+        return;
+    }
+    cur2 &= ~( BRUSHLESS33_CLOSED_LOOP2_MOTOR_RES_MASK | BRUSHLESS33_CLOSED_LOOP2_MOTOR_IND_MASK );
+    cur2 |= ( ( uint32_t )g_motor_res_code << 8 ) & BRUSHLESS33_CLOSED_LOOP2_MOTOR_RES_MASK;
+    cur2 |= ( ( uint32_t )g_motor_ind_code << 0 ) & BRUSHLESS33_CLOSED_LOOP2_MOTOR_IND_MASK;
+    if ( brushless33_write_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, cur2 ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C escribiendo CLOSED_LOOP2." ) );
+        return;
+    }
+
+    uint32_t cur3 = 0;
+    if ( !rmw_field32( BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP3,
+                        BRUSHLESS33_CLOSED_LOOP3_MOTOR_BEMF_CONST_MASK, 23,
+                        g_motor_bemf_code, &cur3 ) )
+    {
+        Serial.println( F( "Error I2C escribiendo CLOSED_LOOP3." ) );
+        return;
+    }
+
+    Serial.println( F( "OK: parametros de motor (R/L/Ke medidos) aplicados." ) );
+    print_hex32( F( "CLOSED_LOOP2 = " ), cur2 );
+    print_hex32( F( "CLOSED_LOOP3 = " ), cur3 );
+}
+
+// Muestra los codigos pendientes (los que se aplicarian con 'p apply' o que
+// ya se escribieron con 'p r/l/k') y, si el driver esta inicializado, lo que
+// realmente hay guardado en CLOSED_LOOP2/3 del chip para comparar.
+static void do_show_motor_params( void )
+{
+    Serial.println( F( "--- Parametros de motor medidos manualmente (pendientes) ---" ) );
+    Serial.print  ( F( " MOTOR_RES  = 0x" ) ); Serial.print( g_motor_res_code, HEX );
+    Serial.print  ( F( "  (~" ) ); Serial.print( code_to_res_ohm( g_motor_res_code ), 4 ); Serial.println( F( " Ohm fase-neutro)" ) );
+    Serial.print  ( F( " MOTOR_IND  = 0x" ) ); Serial.print( g_motor_ind_code, HEX );
+    Serial.print  ( F( "  (~" ) ); Serial.print( code_to_ind_mh( g_motor_ind_code ), 4 ); Serial.println( F( " mH fase-neutro)" ) );
+    Serial.print  ( F( " MOTOR_BEMF_CONST = 0x" ) ); Serial.print( g_motor_bemf_code, HEX );
+    Serial.print  ( F( "  (~" ) ); Serial.print( code_to_bemf_mvhz( g_motor_bemf_code ), 2 ); Serial.println( F( " mV/Hz)" ) );
+
+    if ( !g_initialized )
+    {
+        Serial.println( F( "(driver no inicializado, no se puede leer lo que hay en el chip; use 'i')" ) );
+        return;
+    }
+
+    uint32_t cl2 = 0, cl3 = 0;
+    if ( brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP2, &cl2 ) == BRUSHLESS33_OK &&
+         brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP3, &cl3 ) == BRUSHLESS33_OK )
+    {
+        uint8_t res_active  = ( uint8_t )( ( cl2 & BRUSHLESS33_CLOSED_LOOP2_MOTOR_RES_MASK ) >> 8 );
+        uint8_t ind_active  = ( uint8_t )(   cl2 & BRUSHLESS33_CLOSED_LOOP2_MOTOR_IND_MASK );
+        uint8_t bemf_active = ( uint8_t )( ( cl3 & BRUSHLESS33_CLOSED_LOOP3_MOTOR_BEMF_CONST_MASK ) >> 23 );
+
+        Serial.println( F( "--- Valores ACTIVOS actualmente en el chip ---" ) );
+        Serial.print  ( F( " MOTOR_RES  activo = 0x" ) ); Serial.println( res_active, HEX );
+        Serial.print  ( F( " MOTOR_IND  activo = 0x" ) ); Serial.println( ind_active, HEX );
+        Serial.print  ( F( " MOTOR_BEMF_CONST activo = 0x" ) ); Serial.println( bemf_active, HEX );
+    }
+    else
+    {
+        Serial.println( F( "Error I2C leyendo CLOSED_LOOP2/3." ) );
+    }
+}
+
+// Procesa el subcomando de 'p' (parametros de motor medidos manualmente).
+static void handle_motor_param_cmd( char *rest )
+{
+    char *sub = strtok( rest, " " );
+    if ( !sub || *sub == '\0' )
+    {
+        do_show_motor_params( );
+        return;
+    }
+
+    if ( sub[ 0 ] == 'a' || sub[ 0 ] == 'A' )              // "apply"
+    {
+        do_apply_motor_params( );
+        return;
+    }
+
+    if ( sub[ 0 ] == 'r' || sub[ 0 ] == 'R' )              // resistencia
+    {
+        if ( sub[ 1 ] == '+' ) { g_motor_res_code++; }
+        else if ( sub[ 1 ] == '-' ) { g_motor_res_code--; }
+        else
+        {
+            char *val = strtok( NULL, " " );
+            uint32_t v;
+            if ( !val || !parse_hex_u32( val, &v ) || v > 0xFF )
+            {
+                Serial.println( F( "Uso: p r <hex 00-FF>  |  p r+  |  p r-" ) );
+                return;
+            }
+            g_motor_res_code = ( uint8_t )v;
+        }
+        do_apply_motor_params( );
+        return;
+    }
+
+    if ( sub[ 0 ] == 'l' || sub[ 0 ] == 'L' )              // inductancia
+    {
+        if ( sub[ 1 ] == '+' ) { g_motor_ind_code++; }
+        else if ( sub[ 1 ] == '-' ) { g_motor_ind_code--; }
+        else
+        {
+            char *val = strtok( NULL, " " );
+            uint32_t v;
+            if ( !val || !parse_hex_u32( val, &v ) || v > 0xFF )
+            {
+                Serial.println( F( "Uso: p l <hex 00-FF>  |  p l+  |  p l-" ) );
+                return;
+            }
+            g_motor_ind_code = ( uint8_t )v;
+        }
+        do_apply_motor_params( );
+        return;
+    }
+
+    if ( sub[ 0 ] == 'k' || sub[ 0 ] == 'K' )              // constante BEMF (Ke)
+    {
+        if ( sub[ 1 ] == '+' ) { g_motor_bemf_code++; }
+        else if ( sub[ 1 ] == '-' ) { g_motor_bemf_code--; }
+        else
+        {
+            char *val = strtok( NULL, " " );
+            uint32_t v;
+            if ( !val || !parse_hex_u32( val, &v ) || v > 0xFF )
+            {
+                Serial.println( F( "Uso: p k <hex 00-FF>  |  p k+  |  p k-" ) );
+                return;
+            }
+            g_motor_bemf_code = ( uint8_t )v;
+        }
+        do_apply_motor_params( );
+        return;
+    }
+
+    Serial.println( F( "Subcomando desconocido. Use: p | p r|l|k <hex> | p r|l|k +|- | p apply" ) );
+}
+
+// =========================================================================
+// Control de velocidad por I2C (alternativa al PWM en el pin SPEED/D9)
+// -------------------------------------------------------------------------
+// El SPEED pin del MCF8316A puede aceptar PWM, tension analogica, frecuencia
+// o comando por I2C, seleccionado por PIN_CONFIG.SPEED_MODE (2 bits):
+//   00b = analogico   01b = PWM (default)   10b = I2C   11b = frecuencia
+// En modo I2C, la velocidad se escribe directamente en el registro RAM
+// ALGO_CTRL1 (0xEC), campo DIGITAL_SPEED_CTRL: 15 bits en la posicion
+// [30:16], rango 0..32767 = 0..100%. Formula: valor = (pct/100*32767) << 16.
+//
+// *** ADVERTENCIA (errata conocida del MCF8316A) ***
+// Escribir repetidamente ALGO_CTRL1/ALGO_CTRL2 por I2C mientras el motor
+// esta girando puede colgar el bus I2C (las lecturas devuelven 0xFFFFFFFF).
+// Escriba la velocidad una vez por cambio deseado, no en un loop rapido; si
+// el I2C se cuelga, corte y reponga alimentacion del click (o resetee el
+// MCF8316A) para recuperarlo.
+// =========================================================================
+#define SPEED_MODE_ANALOG  0
+#define SPEED_MODE_PWM     1
+#define SPEED_MODE_I2C     2
+#define SPEED_MODE_FREQ    3
+
+static void do_speed_mode_status( void )
+{
+    if ( !require_init( ) ) return;
+
+    uint32_t pin_cfg = 0;
+    if ( brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_HW_CFG_PIN_CONFIG, &pin_cfg ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C leyendo PIN_CONFIG." ) );
+        return;
+    }
+    uint8_t mode = ( uint8_t )( pin_cfg & BRUSHLESS33_PIN_CONFIG_SPEED_MODE_MASK );
+
+    Serial.print( F( "SPEED_MODE actual = " ) );
+    switch ( mode )
+    {
+        case SPEED_MODE_ANALOG: Serial.println( F( "Analogico (00b)" ) ); break;
+        case SPEED_MODE_PWM:    Serial.println( F( "PWM en pin D9 (01b) [default]" ) ); break;
+        case SPEED_MODE_I2C:    Serial.println( F( "I2C - ALGO_CTRL1.DIGITAL_SPEED_CTRL (10b)" ) ); break;
+        case SPEED_MODE_FREQ:   Serial.println( F( "Frecuencia (11b)" ) ); break;
+    }
+    print_hex32( F( "PIN_CONFIG = " ), pin_cfg );
+}
+
+// Cambia PIN_CONFIG.SPEED_MODE preservando el resto de los bits del registro.
+static bool do_speed_mode_set( uint8_t mode )
+{
+    if ( !require_init( ) ) return false;
+
+    uint32_t pin_cfg = 0;
+    if ( brushless33_read_reg_32( &motor_ctx, BRUSHLESS33_EREG_HW_CFG_PIN_CONFIG, &pin_cfg ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C leyendo PIN_CONFIG." ) );
+        return false;
+    }
+    pin_cfg &= ~( ( uint32_t )BRUSHLESS33_PIN_CONFIG_SPEED_MODE_MASK );
+    pin_cfg |= ( ( uint32_t )mode ) & BRUSHLESS33_PIN_CONFIG_SPEED_MODE_MASK;
+
+    if ( brushless33_write_reg_32( &motor_ctx, BRUSHLESS33_EREG_HW_CFG_PIN_CONFIG, pin_cfg ) != BRUSHLESS33_OK )
+    {
+        Serial.println( F( "Error I2C escribiendo PIN_CONFIG." ) );
+        return false;
+    }
+    return true;
+}
+
+// Escribe la velocidad deseada (0..100 %) en ALGO_CTRL1.DIGITAL_SPEED_CTRL.
+// Solo tiene efecto si SPEED_MODE ya esta en I2C (10b); ver 'z on'.
+static void do_i2c_speed_set( float percent )
+{
+    if ( !require_init( ) ) return;
+    if ( percent < 0.0f )   percent = 0.0f;
+    if ( percent > 100.0f ) percent = 100.0f;
+
+    uint32_t speed_code = ( uint32_t )( ( percent / 100.0f ) * 32767.0f );
+    uint32_t reg_val = speed_code << 16;
+
+    err_t err = brushless33_write_reg_32( &motor_ctx, BRUSHLESS33_RREG_ALG_CTRL_ALGO_CTRL1, reg_val );
+    if ( err == BRUSHLESS33_OK )
+    {
+        Serial.print( F( "Velocidad I2C fijada a " ) );
+        Serial.print( percent, 1 );
+        Serial.print( F( " % (DIGITAL_SPEED_CTRL=" ) );
+        Serial.print( speed_code );
+        Serial.println( F( ")" ) );
+    }
+    else
+    {
+        Serial.println( F( "Error I2C escribiendo ALGO_CTRL1. Si persiste, el bus pudo" ) );
+        Serial.println( F( "haberse colgado por la errata del MCF8316A (ver nota arriba)." ) );
+    }
+}
+
+// Procesa el subcomando de 'z' (control de velocidad por I2C).
+static void handle_i2c_speed_cmd( char *rest )
+{
+    char *sub = strtok( rest, " " );
+    if ( !sub || *sub == '\0' )
+    {
+        do_speed_mode_status( );
+        return;
+    }
+
+    if ( ( sub[ 0 ] == 'o' || sub[ 0 ] == 'O' ) && ( sub[ 1 ] == 'n' || sub[ 1 ] == 'N' ) )
+    {
+        if ( do_speed_mode_set( SPEED_MODE_I2C ) )
+        {
+            Serial.println( F( "OK: SPEED_MODE = I2C. El pin D9 ya no controla la velocidad." ) );
+            Serial.println( F( "Use 'z <0-100>' para fijar la velocidad. Escriba con moderacion" ) );
+            Serial.println( F( "(ver advertencia de errata en 'h')." ) );
+        }
+        return;
+    }
+
+    if ( ( sub[ 0 ] == 'o' || sub[ 0 ] == 'O' ) && ( sub[ 1 ] == 'f' || sub[ 1 ] == 'F' ) )
+    {
+        if ( do_speed_mode_set( SPEED_MODE_PWM ) )
+        {
+            Serial.println( F( "OK: SPEED_MODE = PWM. El pin D9 vuelve a controlar la velocidad." ) );
+        }
+        return;
+    }
+
+    float pct = atof( sub );
+    do_i2c_speed_set( pct );
+}
+
 // =========================================================================
 // Parser de comandos
 // =========================================================================
@@ -552,6 +897,14 @@ static void handle_command( char *line )
 
         case 'e': case 'E':
             do_dump_eeprom( );
+            break;
+
+        case 'p': case 'P':
+            handle_motor_param_cmd( rest );
+            break;
+
+        case 'z': case 'Z':
+            handle_i2c_speed_cmd( rest );
             break;
 
         case 'w': case 'W':
