@@ -605,11 +605,38 @@ err_t brushless33_run_auto_mpet ( brushless33_t *ctx )
     return BRUSHLESS33_OK;
 }
 
-uint32_t brushless33_read_speed_rpm ( brushless33_t *ctx )
-{
-    uint32_t speed = 0;
-    brushless33_read_reg_32 ( ctx, BRUSHLESS33_RREG_ALG_VAR_SPEED_FDBK, &speed );
-    return speed;
+// 2. Lectura de Velocidad Mecánica Corregida (IQ27, MAX_SPEED y 7 pares de polos)
+uint32_t brushless33_read_speed_rpm ( brushless33_t *ctx ) {
+    uint32_t cl4_val = 0;
+    uint32_t speed_fdbk_raw = 0;
+    
+    // Leer el registro CLOSED_LOOP4 (0x8E) para obtener la referencia de velocidad máxima activa
+    if ( brushless33_read_reg_32( ctx, BRUSHLESS33_EREG_ALG_CFG_CLOSED_LOOP4, &cl4_val ) != BRUSHLESS33_OK ) {
+        return 0;
+    }
+    
+    // Extraer el campo MAX_SPEED de 14 bits inferiores
+    uint32_t max_speed_reg = cl4_val & BRUSHLESS33_CLOSED_LOOP4_MAX_SPEED_MASK;
+    if ( max_speed_reg == 0 ) {
+        return 0; // Protegemos contra divisiones por cero antes de que el chip esté inicializado
+    }
+    
+    // Convertir el valor del registro a Hercios eléctricos reales (1 LSB = 1/6 Hz)
+    float max_speed_hz = ( float )max_speed_reg / 6.0f;
+    
+    // Leer la velocidad de lazo cerrado estimada actual en SPEED_FDBK (0x752)
+    if ( brushless33_read_reg_32( ctx, BRUSHLESS33_RREG_ALG_VAR_SPEED_FDBK, &speed_fdbk_raw ) != BRUSHLESS33_OK ) {
+        return 0;
+    }
+    
+    // Traducir el estimador IQ27 a frecuencia eléctrica real en Hz
+    float speed_hz = ( ( float )( int32_t )speed_fdbk_raw / 134217728.0f ) * max_speed_hz;
+    
+    // Convertir frecuencia eléctrica a revoluciones mecánicas por minuto (RPM)
+    // RPM = (Hz_eléctricos * 60) / pares_de_polos (en tu motor de 930KV son 7 pares de polos)
+    float rpm = ( speed_hz * 60.0f ) / 7.0f;
+    
+    return ( uint32_t )abs( rpm );
 }
 
 float brushless33_read_vm_voltage ( brushless33_t *ctx )
@@ -623,12 +650,14 @@ float brushless33_read_vm_voltage ( brushless33_t *ctx )
     return ( ( float )raw * 60.0f ) / 134217728.0f;
 }
 
-float brushless33_read_bus_current ( brushless33_t *ctx )
-{
+float brushless33_read_bus_current ( brushless33_t *ctx ) {
     uint32_t raw = 0;
-    brushless33_read_reg_32 ( ctx, BRUSHLESS33_RREG_ALG_VAR_BUS_CURRENT, &raw );
-    // El registro BUS_CURRENT (0x410) esta en formato IQ27: I = raw * 1.25 / 2^27
-    return ( ( float )( int32_t )raw * 1.25f ) / 134217728.0f;
+    if ( brushless33_read_reg_32( ctx, BRUSHLESS33_RREG_ALG_VAR_BUS_CURRENT, &raw ) == BRUSHLESS33_OK ) {
+        // Forzamos el casteo a un entero con signo de 32 bits (permite leer corrientes negativas de frenado)
+        int32_t signed_raw = ( int32_t )raw;
+        return ( ( float )signed_raw * 1.25f ) / 134217728.0f; // 134217728 es 2^27
+    }
+    return 0.0f;
 }
 
 // ------------------------------------------------------------------------- END
