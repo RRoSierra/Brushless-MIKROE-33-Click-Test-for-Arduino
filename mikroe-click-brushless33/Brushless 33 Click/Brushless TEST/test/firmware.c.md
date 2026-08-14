@@ -1159,8 +1159,10 @@ void setup( void )
 
     delay( 300 );
     print_menu( );
-    Serial.println( F( "Listo. Escriba 'i' para inicializar el driver." ) );
+    Serial.println( F( "Inicializando automaticamente el driver..." ) );
+    do_init(); // <-- Inicializacion automatica agregada aqui
 }
+
 
 void loop( void )
 {
