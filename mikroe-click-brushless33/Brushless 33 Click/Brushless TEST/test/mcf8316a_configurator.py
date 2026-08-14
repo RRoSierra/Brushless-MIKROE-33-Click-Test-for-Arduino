@@ -28,13 +28,13 @@ class MCF8316AConfigurator(tk.Tk):
         self.style = ttk.Style(self)
         self.style.theme_use("clam")
         
-        # Configurar colores corporativos profesionales (Estilo TI / Dark-Mode Industrial)
-        self.bg_color = "#1e1e24"
-        self.card_color = "#2a2a35"
+        # Configurar colores corporativos profesionales (Estilo TI / Clean Light Industrial)
+        self.bg_color = "#f2f4f7"
+        self.card_color = "#ffffff"
         self.accent_color = "#cc0000"  # Rojo TI
-        self.text_color = "#ffffff"
-        self.subtext_color = "#a0a0b0"
-        self.btn_color = "#404050"
+        self.text_color = "#1f2937"
+        self.subtext_color = "#6b7280"
+        self.btn_color = "#e5e7eb"
         self.active_btn_color = "#cc0000"
         
         self.configure(bg=self.bg_color)
@@ -48,9 +48,19 @@ class MCF8316AConfigurator(tk.Tk):
         self.style.configure("Header.TLabel", font=("Consolas", 14, "bold"), foreground=self.accent_color)
         self.style.configure("Subheader.TLabel", font=("Consolas", 11, "bold"), background=self.card_color, foreground=self.text_color)
         self.style.configure("TButton", font=("Consolas", 10, "bold"), background=self.btn_color, foreground=self.text_color, borderwidth=0)
-        self.style.map("TButton", background=[("active", self.active_btn_color)])
-        self.style.configure("Accent.TButton", font=("Consolas", 10, "bold"), background=self.accent_color, foreground=self.text_color)
-        self.style.map("Accent.TButton", background=[("active", "#ff3333")])
+        self.style.map("TButton", background=[("active", "#d1d5db")])
+        self.style.configure("Accent.TButton", font=("Consolas", 10, "bold"), background=self.accent_color, foreground="#ffffff")
+        self.style.map("Accent.TButton", background=[("active", "#b91c1c")])
+
+        # Estilos adicionales ttk adaptados al fondo claro (Clean Light Industrial)
+        self.style.configure("TCombobox", fieldbackground="#ffffff", background="#e5e7eb", foreground="#1f2937", arrowcolor="#1f2937")
+        self.style.map("TCombobox", fieldbackground=[("readonly", "#f8fafc")], background=[("readonly", "#f8fafc")])
+        self.style.configure("TEntry", fieldbackground="#ffffff", foreground="#1f2937", insertcolor="#1f2937")
+        self.style.configure("TScale", background="#f2f4f7", troughcolor="#d1d5db")
+        self.style.configure("TNotebook", background="#f2f4f7")
+        self.style.configure("TNotebook.Tab", background="#e5e7eb", foreground="#4b5563")
+        self.style.map("TNotebook.Tab", background=[("selected", "#ffffff")], foreground=[("selected", "#1f2937")])
+        self.style.configure("TProgressbar", background="#16a34a", troughcolor="#e5e7eb")
         
         # Variables de comunicación
         self.ser = None
@@ -134,7 +144,7 @@ class MCF8316AConfigurator(tk.Tk):
         self.btn_connect = ttk.Button(conn_card, text="CONECTAR", width=12, command=self.toggle_connection)
         self.btn_connect.grid(row=1, column=2, padx=5)
         
-        self.lbl_status = ttk.Label(conn_card, text="BRIDGE: OFFLINE", foreground="#ff3333", font=("Consolas", 10, "bold"), style="Card.TLabel")
+        self.lbl_status = ttk.Label(conn_card, text="BRIDGE: OFFLINE", foreground="#dc2626", font=("Consolas", 10, "bold"), style="Card.TLabel")
         self.lbl_status.grid(row=2, column=0, columnspan=3, sticky="w", pady=(5,0))
         
         # Tarjeta de Controles Rápidos de Hardware (Eje del Motor, Freno, Tracción)
@@ -203,17 +213,17 @@ class MCF8316AConfigurator(tk.Tk):
         ttk.Label(tel_card, text="DASHBOARD DE TELEMETRÍA", style="Subheader.TLabel").pack(anchor="w", pady=(0,10))
         
         # Velocidad RPM
-        self.lbl_tele_rpm = tk.Label(tel_card, text="0", font=("Consolas", 32, "bold"), fg="#00ff00", bg=self.card_color)
+        self.lbl_tele_rpm = tk.Label(tel_card, text="0", font=("Consolas", 32, "bold"), fg="#16a34a", bg=self.card_color)
         self.lbl_tele_rpm.pack(pady=5)
         ttk.Label(tel_card, text="RPM Mecánicas del Eje", font=("Consolas", 9), style="Card.TLabel").pack(pady=(0,15))
         
         # Voltaje Vm
-        self.lbl_tele_vm = tk.Label(tel_card, text="0.00 V", font=("Consolas", 22, "bold"), fg="#ffffff", bg=self.card_color)
+        self.lbl_tele_vm = tk.Label(tel_card, text="0.00 V", font=("Consolas", 22, "bold"), fg="#1f2937", bg=self.card_color)
         self.lbl_tele_vm.pack(pady=5)
         ttk.Label(tel_card, text="Voltaje de Entrada Vm", font=("Consolas", 9), style="Card.TLabel").pack(pady=(0,15))
         
         # Corriente de Bus Ibus
-        self.lbl_tele_ibus = tk.Label(tel_card, text="0 mA", font=("Consolas", 22, "bold"), fg="#ffffff", bg=self.card_color)
+        self.lbl_tele_ibus = tk.Label(tel_card, text="0 mA", font=("Consolas", 22, "bold"), fg="#1f2937", bg=self.card_color)
         self.lbl_tele_ibus.pack(pady=5)
         ttk.Label(tel_card, text="Consumo de Corriente", font=("Consolas", 9), style="Card.TLabel").pack(pady=(0,15))
         
@@ -228,7 +238,7 @@ class MCF8316AConfigurator(tk.Tk):
         
         ttk.Label(right_graph, text="OSCILOSCOPIO GRÁFICO EN TIEMPO REAL (HISTORIAL)", style="Subheader.TLabel").pack(anchor="w", pady=(0,5))
         
-        self.scope_canvas = tk.Canvas(right_graph, bg="#0d0d11", highlightthickness=1, highlightbackground="#444455")
+        self.scope_canvas = tk.Canvas(right_graph, bg="#fafbfc", highlightthickness=1, highlightbackground="#cbd5e1")
         self.scope_canvas.pack(fill="both", expand=True)
         
         # Botón para activar el muestreo de datos continuo
@@ -251,25 +261,25 @@ class MCF8316AConfigurator(tk.Tk):
         ttk.Label(left_box, text="Resistencia de Fase ($R_{PH}$):", style="Card.TLabel").pack(anchor="w", pady=2)
         self.scale_res = ttk.Scale(left_box, from_=1, to=255, orient="horizontal", command=self.on_res_scale_changed)
         self.scale_res.pack(fill="x", pady=2)
-        self.scale_res.set(0x4D) # Default medido 0.2116 Ohm
         self.lbl_res_val = ttk.Label(left_box, text="Código: 0x4D (~~ 0.210 Ohm)", style="Card.TLabel")
         self.lbl_res_val.pack(anchor="e", pady=(0,10))
+        self.scale_res.set(0x4D) # Default medido 0.2116 Ohm
         
         # Inductancia L
         ttk.Label(left_box, text="Inductancia de Fase ($L_{PH}$):", style="Card.TLabel").pack(anchor="w", pady=2)
         self.scale_ind = ttk.Scale(left_box, from_=1, to=255, orient="horizontal", command=self.on_ind_scale_changed)
         self.scale_ind.pack(fill="x", pady=2)
-        self.scale_ind.set(0x08) # Default medido 0.013 mH
         self.lbl_ind_val = ttk.Label(left_box, text="Código: 0x08 (~~ 0.013 mH)", style="Card.TLabel")
         self.lbl_ind_val.pack(anchor="e", pady=(0,10))
+        self.scale_ind.set(0x08) # Default medido 0.013 mH
         
         # Constante Ke (Back-EMF)
         ttk.Label(left_box, text="Constante de Back-EMF ($K_t$):", style="Card.TLabel").pack(anchor="w", pady=2)
         self.scale_bemf = ttk.Scale(left_box, from_=1, to=255, orient="horizontal", command=self.on_bemf_scale_changed)
         self.scale_bemf.pack(fill="x", pady=2)
-        self.scale_bemf.set(0x21) # Default medido 5.54 mV/Hz
         self.lbl_bemf_val = ttk.Label(left_box, text="Código: 0x21 (~~ 5.60 mV/Hz)", style="Card.TLabel")
         self.lbl_bemf_val.pack(anchor="e", pady=(0,15))
+        self.scale_bemf.set(0x21) # Default medido 5.54 mV/Hz
         
         # Botón para inyectar estos parámetros manuales a las bobinas
         btn_apply_manual = ttk.Button(left_box, text="INYECTAR COEFICIENTES R/L/Ke A SHADOW RAM", command=self.apply_manual_motor_params)
@@ -438,7 +448,7 @@ class MCF8316AConfigurator(tk.Tk):
         self.progress_mpet = ttk.Progressbar(right_box, orient="horizontal", mode="determinate")
         self.progress_mpet.pack(fill="x", pady=10)
         
-        self.lbl_mpet_state = tk.Label(right_box, text="ESPERANDO INICIO...", font=("Consolas", 12, "bold"), fg="#ffffff", bg=self.card_color)
+        self.lbl_mpet_state = tk.Label(right_box, text="ESPERANDO INICIO...", font=("Consolas", 12, "bold"), fg="#1f2937", bg=self.card_color)
         self.lbl_mpet_state.pack(pady=5)
 
     # PESTAÑA 5: PROTECCIONES, LIMITACIONES Y SEGURIDAD
@@ -530,7 +540,7 @@ class MCF8316AConfigurator(tk.Tk):
         
         # Historial de comandos en consola local
         ttk.Label(left_box, text="Historial de comandos:", style="Card.TLabel").pack(anchor="w", pady=(10, 2))
-        self.txt_console = tk.Text(left_box, height=12, bg="#0d0d11", fg="#00ff00", font=("Consolas", 9), insertbackground="white")
+        self.txt_console = tk.Text(left_box, height=12, bg="#fafbfc", fg="#15803d", font=("Consolas", 9), insertbackground="#1f2937")
         self.txt_console.pack(fill="both", expand=True)
         
         # Lado Derecho: Volcado de registros y Configuración
@@ -543,7 +553,7 @@ class MCF8316AConfigurator(tk.Tk):
         right_box.grid_rowconfigure(9, weight=1)
         btn_dump_eeprom.pack(fill="x", pady=5)
         
-        self.txt_dump = tk.Text(right_box, bg="#1a1a24", fg="#ffffff", font=("Consolas", 9), wrap="none")
+        self.txt_dump = tk.Text(right_box, bg="#f8fafc", fg="#1f2937", font=("Consolas", 9), wrap="none")
         self.txt_dump.pack(fill="both", expand=True, pady=(10, 0))
 
     # =========================================================================
@@ -567,7 +577,7 @@ class MCF8316AConfigurator(tk.Tk):
                 time.sleep(2.0)  # Retardo de autoreset de Arduino Nano
                 self.serial_connected = True
                 self.btn_connect.configure(text="DESCONECTAR")
-                self.lbl_status.configure(text=f"BRIDGE: ONLINE ({port})", foreground="#00ff00")
+                self.lbl_status.configure(text=f"BRIDGE: ONLINE ({port})", foreground="#16a34a")
                 self.log_console("-> Conectado exitosamente con Arduino Nano Bridge.")
                 
                 # Inicializar el driver MCF8316A a través del Bridge
@@ -586,7 +596,7 @@ class MCF8316AConfigurator(tk.Tk):
             except:
                 pass
         self.btn_connect.configure(text="CONECTAR")
-        self.lbl_status.configure(text="BRIDGE: OFFLINE", foreground="#ff3333")
+        self.lbl_status.configure(text="BRIDGE: OFFLINE", foreground="#dc2626")
         self.log_console("-> Puerto serial desconectado.")
 
     def send_command_raw(self, cmd_str):
@@ -872,7 +882,7 @@ class MCF8316AConfigurator(tk.Tk):
         self.mpet_running = True
         self.btn_run_mpet.configure(state="disabled", text="CALIBRANDO...")
         self.progress_mpet["value"] = 5
-        self.lbl_mpet_state.configure(text="PREPARANDO DRIVER (LIMPIANDO FALLAS)...", foreground="#00ff00")
+        self.lbl_mpet_state.configure(text="PREPARANDO DRIVER (LIMPIANDO FALLAS)...", foreground="#16a34a")
         
         # Lanzar hilo asíncrono para no bloquear la GUI durante la medición de 10-15s
         threading.Thread(target=self.mpet_calibration_thread_proc).start()
@@ -957,11 +967,11 @@ class MCF8316AConfigurator(tk.Tk):
                     self.lbl_mpet_state.configure(text="ESTADO: ACELERANDO EN LAZO ABIERTO (MEDICIÓN KE)...")
                 elif state == 0x17:
                     self.progress_mpet["value"] = 100
-                    self.lbl_mpet_state.configure(text="ESTADO: ¡CALIBRACIÓN COMPLETADA CON ÉXITO!", foreground="#00ff00")
+                    self.lbl_mpet_state.configure(text="ESTADO: ¡CALIBRACIÓN COMPLETADA CON ÉXITO!", foreground="#16a34a")
                     success = True
                     break
                 elif state == 0x18:
-                    self.lbl_mpet_state.configure(text="ESTADO: ¡FALLÓ MEDICIÓN MPET (PÉRDIDA PASO)!", foreground="#ff3333")
+                    self.lbl_mpet_state.configure(text="ESTADO: ¡FALLÓ MEDICIÓN MPET (PÉRDIDA PASO)!", foreground="#dc2626")
                     break
                 
             time.sleep(0.4)
@@ -1191,7 +1201,7 @@ class MCF8316AConfigurator(tk.Tk):
                     self.lbl_tele_rpm.configure(text=f"{int(rpm)}")
                     self.lbl_tele_vm.configure(text=f"{vm:.2f} V")
                     self.lbl_tele_ibus.configure(text=f"{int(current_amps * 1000.0)} mA")
-                    self.lbl_tele_state.configure(text=state_name, foreground="#00ff00" if state_code == 0x09 else self.accent_color)
+                    self.lbl_tele_state.configure(text=state_name, foreground="#16a34a" if state_code == 0x09 else self.accent_color)
                     
                     # Actualizar historial y re-dibujar el osciloscopio
                     self.rpm_history.pop(0)
@@ -1218,9 +1228,9 @@ class MCF8316AConfigurator(tk.Tk):
         
         # Dibujar rejilla de osciloscopio
         for y in range(0, h, 40):
-            self.scope_canvas.create_line(0, y, w, y, fill="#222233", dash=(2, 4))
+            self.scope_canvas.create_line(0, y, w, y, fill="#d7dce3", dash=(2, 4))
         for x in range(0, w, 40):
-            self.scope_canvas.create_line(x, 0, x, h, fill="#222233", dash=(2, 4))
+            self.scope_canvas.create_line(x, 0, x, h, fill="#d7dce3", dash=(2, 4))
             
         # Graficar RPM (Línea Verde)
         max_rpm_scale = 4000.0
@@ -1230,7 +1240,7 @@ class MCF8316AConfigurator(tk.Tk):
             y_coord = h - ((val / max_rpm_scale) * (h - 20)) - 10
             points_rpm.append((x_coord, y_coord))
         if len(points_rpm) > 1:
-            self.scope_canvas.create_line(points_rpm, fill="#00ff00", width=2)
+            self.scope_canvas.create_line(points_rpm, fill="#16a34a", width=2)
             
         # Graficar corriente en mA (Línea Azul)
         max_i_scale = 4000.0
@@ -1240,11 +1250,11 @@ class MCF8316AConfigurator(tk.Tk):
             y_coord = h - ((val / max_i_scale) * (h - 20)) - 10
             points_i.append((x_coord, y_coord))
         if len(points_i) > 1:
-            self.scope_canvas.create_line(points_i, fill="#3399ff", width=1.5)
+            self.scope_canvas.create_line(points_i, fill="#2563eb", width=1.5)
             
         # Leyenda flotante
-        self.scope_canvas.create_text(20, 20, anchor="w", text=f"Verde: RPM del Eje (Escala 4k)", fill="#00ff00", font=("Consolas", 8, "bold"))
-        self.scope_canvas.create_text(20, 35, anchor="w", text=f"Azul: Corriente de Bus (Escala 4A)", fill="#3399ff", font=("Consolas", 8, "bold"))
+        self.scope_canvas.create_text(20, 20, anchor="w", text=f"Verde: RPM del Eje (Escala 4k)", fill="#16a34a", font=("Consolas", 8, "bold"))
+        self.scope_canvas.create_text(20, 35, anchor="w", text=f"Azul: Corriente de Bus (Escala 4A)", fill="#2563eb", font=("Consolas", 8, "bold"))
 
     # =========================================================================
     # UTILIDADES GENERALES
